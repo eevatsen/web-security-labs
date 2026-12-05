@@ -1,0 +1,33 @@
+=== Перевірка захисту токенів (завдання 3) ===
+Токен із невірним підписом -> HTTP 401: {"error":"unauthorized"}
+Токен, підписаний сторонньою парою RSA -> HTTP 401: {"error":"unauthorized"}
+
+=== Перевірка ротації та повторного використання refresh-токена (завдання 4, варіант 7) ===
+Штатна ротація POST /auth/refresh -> HTTP 200: {"ok":true}
+Повторне пред'явлення старого токена -> HTTP 401: {"error":"reuse_detected"}
+Запит із новим токеном після відкликання сім'ї -> HTTP 401: {"error":"reuse_detected"}
+Вихід POST /auth/logout -> HTTP 200; повторний refresh -> HTTP 401: {"error":"reuse_detected"}
+
+=== Перевірка ключів станцій (завдання 6) ===
+own key EW-011 -> HTTP 202: {"accepted":true}
+foreign key on EW-042 -> HTTP 401: {"error":"invalid_station_key"}
+old shared key -> HTTP 401: {"error":"invalid_station_key"}
+unknown station EW-999 -> HTTP 401: {"error":"invalid_station_key"}
+
+=== Перевірка захисту імпорту (завдання 7) ===
+http://127.0.0.1:4100/readings.json -> HTTP 200: {"ok":true,"imported":3}
+http://127.0.0.1:4200/ -> HTTP 400: {"error":"blocked_host"}
+http://127.0.0.1:4100/redirect?to=http://127.0.0.1:4200/ -> HTTP 502: {"error":"upstream_rejected","upstreamStatus":302}
+http://localhost:4200/ -> HTTP 400: {"error":"blocked_host"}
+http://[::1]:4200/ -> HTTP 400: {"error":"blocked_host"}
+http://[::ffff:127.0.0.1]:4200/ -> HTTP 400: {"error":"blocked_host"}
+http://2130706433:4200/ -> HTTP 400: {"error":"blocked_host"}
+ftp://127.0.0.1:4100/readings.json -> HTTP 400: {"error":"bad_scheme"}
+
+=== Перевірка обмеження частоти (завдання 8) ===
+Логін (7 невдалих спроб): [401, 401, 401, 401, 401, 429, 429]
+Телеметрія (62 запити): 202 x 60, 429 x 2
+
+=== Перевірка TOTP MFA (завдання 9) ===
+enable=200, mfaRequired=True, mfaToken->/auth/me=401, wrong=401, replay=401
+DB totpSecret перевірка: {"mfaEnabled":true,"totpParts":3,"totpPrefix":"6y2PZlesRVSxhtDq.1roFKVg","totpLastStep":59882597}
