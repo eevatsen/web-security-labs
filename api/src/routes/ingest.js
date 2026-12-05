@@ -4,6 +4,7 @@ import { Station, Measurement } from "../models/index.js";
 import { sha256 } from "../lib/hash.js";
 import { telemetryLimiter } from "../security/rateLimit.js";
 import { readingSchema } from "../validation/schemas.js";
+import { logSecurityEvent, safeArg } from "../security/audit.js";
 
 export const ingest = Router();
 
@@ -18,7 +19,6 @@ function safeHashEqual(storedHex, candidateHex) {
   return typeof storedHex === "string" && storedHex.length === 64 && eq;
 }
 
-// POST /api/stations/:id/readings — лімітер -> автентифікація станції -> сувора перевірка схеми
 ingest.post("/:id/readings", telemetryLimiter, express.json({ limit: "16kb" }), async (req, res) => {
   const key = req.get("x-station-key");
   const station = await Station.findOne({ stationId: req.params.id });
@@ -26,11 +26,23 @@ ingest.post("/:id/readings", telemetryLimiter, express.json({ limit: "16kb" }), 
   const valid = safeHashEqual(station?.secretHash, candidateHash);
 
   if (!station || !valid) {
+    logSecurityEvent(req, {
+      event: `authn_login_fail:station/${safeArg(req.params.id)}`,
+      level: "WARN",
+      description: "Невдала автентифікація станції моніторингу",
+      status: 401,
+    });
     return res.status(401).json({ error: "invalid_station_key" });
   }
 
   const parsed = readingSchema.safeParse(req.body);
   if (!parsed.success) {
+    logSecurityEvent(req, {
+      event: `input_validation_fail:station/${safeArg(station.stationId)}`,
+      level: "WARN",
+      description: "Некоректні показники телеметрії відхилено",
+      status: 400,
+    });
     return res.status(400).json({ error: "invalid_reading" });
   }
 

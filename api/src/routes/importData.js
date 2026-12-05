@@ -3,23 +3,42 @@ import { Measurement, Station } from "../models/index.js";
 import { requireAuth, requireRole, stationScope } from "../auth/requireAuth.js";
 import { validateImportUrl } from "../security/ssrf.js";
 import { importRowSchema } from "../validation/schemas.js";
+import { logSecurityEvent, safeArg } from "../security/audit.js";
 
 export const importData = Router();
 importData.use(requireAuth);
 
 const MAX_IMPORT_ROWS = 100;
 
-// POST /api/stations/:id/import { sourceUrl }
 importData.post("/:id/import", requireRole("operator", "admin"), async (req, res) => {
   const station = await Station.findOne({
     stationId: req.params.id,
     ...stationScope(req.user),
   });
-  if (!station) return res.status(404).json({ error: "not_found" });
+  if (!station) {
+    const exists = await Station.findOne({ stationId: req.params.id });
+    if (exists) {
+      logSecurityEvent(req, {
+        event: `authz_fail:${safeArg(req.user.sub)}:${safeArg(req.params.id)}`,
+        level: "WARN",
+        description: "Спроба імпорту для чужої станції відхилена",
+        status: 404,
+      });
+    }
+    return res.status(404).json({ error: "not_found" });
+  }
 
   const { sourceUrl } = req.body || {};
   const check = await validateImportUrl(sourceUrl);
   if (!check.ok) {
+    let targetHost = "invalid";
+    try { targetHost = new URL(String(sourceUrl)).host; } catch {}
+    logSecurityEvent(req, {
+      event: `malicious_ssrf:${safeArg(req.user.sub)}:${safeArg(targetHost)}`,
+      level: "HIGH",
+      description: "Спроба імпорту із забороненої адреси відхилена",
+      status: 400,
+    });
     return res.status(400).json({ error: check.reason });
   }
 
@@ -30,6 +49,14 @@ importData.post("/:id/import", requireRole("operator", "admin"), async (req, res
     });
 
     if (upstream.status !== 200) {
+      if (upstream.status >= 300 && upstream.status < 400) {
+        logSecurityEvent(req, {
+          event: `malicious_ssrf:${safeArg(req.user.sub)}:redirect`,
+          level: "HIGH",
+          description: "Спроба переадресації джерела імпорту заблокована",
+          status: 502,
+        });
+      }
       return res.status(502).json({ error: "upstream_rejected", upstreamStatus: upstream.status });
     }
 

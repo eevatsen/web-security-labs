@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { verifyAccessToken } from "../auth/tokens.js";
+import { logSecurityEvent } from "./audit.js";
 
 function loadCsrfSecret() {
   const s = process.env.CSRF_SECRET;
@@ -50,6 +51,12 @@ export function csrfProtection(req, res, next) {
 
   const fetchSite = (req.get("sec-fetch-site") || "").toLowerCase();
   if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+    logSecurityEvent(req, {
+      event: "csrf_rejected:fetch_metadata",
+      level: "WARN",
+      description: "Запит відхилено перевіркою Sec-Fetch-Site",
+      status: 403,
+    });
     return res.status(403).json({ error: "csrf_rejected" });
   }
 
@@ -58,10 +65,22 @@ export function csrfProtection(req, res, next) {
   if (accessCookie && !CSRF_EXEMPT_PATHS.has(req.path)) {
     const payload = verifyAccessToken(accessCookie);
     if (!payload || !payload.sub) {
+      logSecurityEvent(req, {
+        event: "csrf_rejected:invalid_cookie",
+        level: "WARN",
+        description: "Запит із недійсною cookie відхилено перевіркою CSRF",
+        status: 403,
+      });
       return res.status(403).json({ error: "csrf_rejected" });
     }
     const csrfHeader = req.get("x-csrf-token") || "";
     if (!verifyCsrfToken(csrfHeader, String(payload.sub))) {
+      logSecurityEvent(req, {
+        event: "csrf_rejected:missing_or_invalid_token",
+        level: "WARN",
+        description: "Відсутній або недійсний заголовок X-CSRF-Token",
+        status: 403,
+      });
       return res.status(403).json({ error: "csrf_rejected" });
     }
   }

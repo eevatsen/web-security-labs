@@ -1,7 +1,7 @@
 import { verifyAccessToken } from "./tokens.js";
 import { User } from "../models/index.js";
+import { logSecurityEvent, safeArg } from "../security/audit.js";
 
-// Незмінна таблиця ролей без успадкування від Object.prototype (захист від __proto__/constructor)
 const ROLE_INHERITS = Object.freeze(
   Object.assign(Object.create(null), {
     admin:    Object.freeze(["admin", "operator", "viewer"]),
@@ -12,7 +12,6 @@ const ROLE_INHERITS = Object.freeze(
 
 export const KNOWN_ROLES = Object.freeze(Object.keys(ROLE_INHERITS));
 
-// Автентифікація: перевірка RS256 JWT + читання актуальної ролі й міста з бази
 export async function requireAuth(req, res, next) {
   try {
     const authHeader = req.get("authorization") || "";
@@ -39,18 +38,29 @@ export async function requireAuth(req, res, next) {
   }
 }
 
-// Перевірка ролі за принципом fail-closed
 export function requireRole(...allowed) {
   return (req, res, next) => {
     try {
       const role = req.user?.role;
       if (typeof role !== "string" || !Object.prototype.hasOwnProperty.call(ROLE_INHERITS, role)) {
+        logSecurityEvent(req, {
+          event: `authz_fail:${safeArg(req.user?.sub || "unknown")}:role`,
+          level: "WARN",
+          description: "Відмова за роллю (роль відсутня в таблиці)",
+          status: 403,
+        });
         return res.status(403).json({ error: "forbidden" });
       }
       const effective = ROLE_INHERITS[role];
       if (Array.isArray(effective) && effective.some(r => allowed.includes(r))) {
         return next();
       }
+      logSecurityEvent(req, {
+        event: `authz_fail:${safeArg(req.user?.sub || "unknown")}:role`,
+        level: "WARN",
+        description: "Недостатньо прав ролі для виконання операції",
+        status: 403,
+      });
       return res.status(403).json({ error: "forbidden" });
     } catch {
       return res.status(403).json({ error: "forbidden" });
@@ -58,7 +68,6 @@ export function requireRole(...allowed) {
   };
 }
 
-// Обчислення scope-фільтра станцій за роллю та містом із бази (fail-closed для невідомої ролі)
 export function stationScope(user) {
   if (!user || typeof user.role !== "string") return { stationId: "__none__" };
   if (user.role === "admin") return {};
@@ -67,7 +76,6 @@ export function stationScope(user) {
   return { stationId: "__none__" };
 }
 
-// Проєкція дозволених полів станції (виключає secretHash та інші службові поля)
 export function projectStation(s) {
   if (!s) return null;
   return {

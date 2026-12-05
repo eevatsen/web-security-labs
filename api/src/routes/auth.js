@@ -16,6 +16,7 @@ import { requireAuth } from "../auth/requireAuth.js";
 import { loginLimiter, mfaLimiter } from "../security/rateLimit.js";
 import { issueCsrfToken } from "../security/csrf.js";
 import { loginSchema } from "../validation/schemas.js";
+import { logSecurityEvent, safeArg } from "../security/audit.js";
 import { config } from "../config.js";
 
 export const auth = Router();
@@ -58,10 +59,16 @@ async function issueSessionResponse(res, user) {
   return res.json({ ok: true, role: user.role, username: user.username });
 }
 
-// POST /auth/login { username, password } — перевірка схеми Zod перед зверненням до БД
+// POST /auth/login
 auth.post("/login", loginLimiter, async (req, res) => {
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success) {
+    logSecurityEvent(req, {
+      event: "input_validation_fail:login",
+      level: "WARN",
+      description: "Некоректний формат тіла запиту входу",
+      status: 400,
+    });
     return res.status(400).json({ error: "invalid_request" });
   }
   const { username, password } = parsed.data;
@@ -80,6 +87,12 @@ auth.post("/login", loginLimiter, async (req, res) => {
       }
       await User.updateMany({ username: user.username }, { $set: update });
     }
+    logSecurityEvent(req, {
+      event: `authn_login_fail:${safeArg(username)}`,
+      level: "WARN",
+      description: "Невдала спроба автентифікації користувача",
+      status: 401,
+    });
     return res.status(401).json({ error: "invalid_credentials" });
   }
 
@@ -95,10 +108,16 @@ auth.post("/login", loginLimiter, async (req, res) => {
     return res.json({ mfaRequired: true, mfaToken });
   }
 
+  logSecurityEvent(req, {
+    event: `authn_login_success:${safeArg(user.username)}`,
+    level: "INFO",
+    description: "Успішний вхід користувача",
+    status: 200,
+  });
   return issueSessionResponse(res, user);
 });
 
-// GET /auth/csrf — видача HMAC-токена CSRF без кешування
+// GET /auth/csrf
 auth.get("/csrf", requireAuth, (req, res) => {
   res.set("Cache-Control", "no-store");
   res.json({ csrfToken: issueCsrfToken(req.user.sub) });
@@ -113,6 +132,14 @@ auth.post("/refresh", async (req, res) => {
   });
 
   if (!result.ok) {
+    if (result.reason === "reuse_detected" && result.securityEvent) {
+      logSecurityEvent(req, {
+        event: `authn_token_reuse:${safeArg(result.securityEvent.userId)}`,
+        level: "CRITICAL",
+        description: "Виявлено повторне використання refresh-токена; сім'ю відкликано",
+        status: 401,
+      });
+    }
     clearSessionCookies(res);
     return res.status(401).json({ error: result.reason });
   }
@@ -160,7 +187,15 @@ auth.post("/mfa/enable", requireAuth, mfaLimiter, async (req, res) => {
   if (user.mfaEnabled) return res.status(409).json({ error: "mfa_already_enabled" });
 
   const { valid, timeStep } = await verifyTotpCode(user.totpSecret, String(req.body?.code || ""), user.totpLastStep);
-  if (!valid) return res.status(401).json({ error: "invalid_mfa_code" });
+  if (!valid) {
+    logSecurityEvent(req, {
+      event: `authn_login_fail:${safeArg(user.username)}`,
+      level: "WARN",
+      description: "Невірний TOTP-код під час активації MFA",
+      status: 401,
+    });
+    return res.status(401).json({ error: "invalid_mfa_code" });
+  }
 
   await User.updateMany(
     { username: user.username },
@@ -183,6 +218,12 @@ auth.post("/mfa/verify", mfaLimiter, async (req, res) => {
 
   const { valid, timeStep } = await verifyTotpCode(user.totpSecret, String(code || ""), user.totpLastStep);
   if (!valid) {
+    logSecurityEvent(req, {
+      event: `authn_login_fail:${safeArg(user.username)}`,
+      level: "WARN",
+      description: "Невірний або повторний TOTP-код під час перевірки MFA",
+      status: 401,
+    });
     return res.status(401).json({ error: "invalid_mfa_code" });
   }
 
@@ -190,6 +231,12 @@ auth.post("/mfa/verify", mfaLimiter, async (req, res) => {
     { username: user.username },
     { $set: { totpLastStep: timeStep } },
   );
+  logSecurityEvent(req, {
+    event: `authn_login_success:${safeArg(user.username)}`,
+    level: "INFO",
+    description: "Успішний вхід користувача з TOTP MFA",
+    status: 200,
+  });
   return issueSessionResponse(res, user);
 });
 
