@@ -1,0 +1,1370 @@
+diff --git a/api/scripts/check-access.mjs b/api/scripts/check-access.mjs
+new file mode 100644
+index 0000000..d80a8ad
+--- /dev/null
++++ b/api/scripts/check-access.mjs
+@@ -0,0 +1,141 @@
++// Скрипт перевірки відповідності API політиці docs/ACCESS-MATRIX.md (ЛР №2)
++const BASE = process.env.API_BASE || "http://localhost:3000";
++
++const parsed = new URL(BASE);
++if (!["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname)) {
++  console.error(`[check-access] Дозволено лише локальні адреси (localhost/127.0.0.1/[::1]), отримано: ${parsed.hostname}`);
++  process.exit(1);
++}
++
++const USERS = {
++  admin:         { username: "admin",         password: "Admin!2026" },
++  operator_kyiv: { username: "operator_kyiv", password: "kyiv123" },
++  viewer:        { username: "viewer",        password: "viewer000" },
++  auditor:       { username: "auditor",       password: "audit321" },
++};
++
++const EXPECTED_STATIONS = {
++  admin:         ["EW-011", "EW-012", "EW-017", "EW-031", "EW-042"],
++  operator_kyiv: ["EW-011", "EW-012", "EW-017"],
++  viewer:        ["EW-011", "EW-012", "EW-017"],
++};
++
++const tokens = {};
++let failures = 0;
++
++function extractToken(res, body) {
++  const cookies = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [];
++  for (const c of cookies) {
++    const m = /^accessToken=([^;]+)/.exec(c);
++    if (m) return m[1];
++  }
++  return body?.accessToken || null;
++}
++
++async function loginAll() {
++  for (const [key, creds] of Object.entries(USERS)) {
++    const res = await fetch(`${BASE}/auth/login`, {
++      method: "POST",
++      headers: { "content-type": "application/json" },
++      body: JSON.stringify(creds),
++    });
++    const body = await res.json().catch(() => ({}));
++    const tok = extractToken(res, body);
++    if (!res.ok || !tok) {
++      console.log(`FAIL ${key} POST /auth/login → ${res.status} (очікувано 200 із токеном)`);
++      failures++;
++    } else {
++      tokens[key] = tok;
++    }
++  }
++}
++
++function report(ok, user, method, path, actual, expected) {
++  const tag = ok ? "PASS" : "FAIL";
++  if (!ok) failures++;
++  console.log(`${tag} ${user} ${method} ${path} → ${actual} (очікувано ${expected})`);
++}
++
++async function req(user, method, path, body = undefined) {
++  const headers = {};
++  if (tokens[user]) headers["authorization"] = `Bearer ${tokens[user]}`;
++  if (body !== undefined) headers["content-type"] = "application/json";
++  const res = await fetch(`${BASE}${path}`, {
++    method,
++    headers,
++    body: body !== undefined ? JSON.stringify(body) : undefined,
++  });
++  const data = await res.json().catch(() => null);
++  return { status: res.status, data };
++}
++
++const CHECKS = [
++  // operator_kyiv (свої: EW-011, EW-012, EW-017; чужі: EW-031, EW-042)
++  { u: "operator_kyiv", m: "GET",   p: "/api/stations/EW-011",              exp: [200] },
++  { u: "operator_kyiv", m: "GET",   p: "/api/stations/EW-042",              exp: [403, 404] },
++  { u: "operator_kyiv", m: "GET",   p: "/api/stations/EW-011/measurements", exp: [200] },
++  { u: "operator_kyiv", m: "GET",   p: "/api/stations/EW-042/measurements", exp: [403, 404] },
++  { u: "operator_kyiv", m: "PATCH", p: "/api/stations/EW-011/threshold",    exp: [403], body: { pm25AlertThreshold: 35 } },
++  { u: "operator_kyiv", m: "PATCH", p: "/api/stations/EW-042/threshold",    exp: [403], body: { pm25AlertThreshold: 45 } },
++  { u: "operator_kyiv", m: "PUT",   p: "/api/stations/EW-017/note",         exp: [200], body: { note: "" } },
++  { u: "operator_kyiv", m: "PUT",   p: "/api/stations/EW-042/note",         exp: [403, 404], body: { note: "" } },
++  { u: "operator_kyiv", m: "POST",  p: "/api/stations/EW-011/import",       exp: [200], body: { sourceUrl: "http://127.0.0.1:4100/readings.json" } },
++  { u: "operator_kyiv", m: "POST",  p: "/api/stations/EW-042/import",       exp: [403, 404], body: { sourceUrl: "http://127.0.0.1:4100/readings.json" } },
++  { u: "operator_kyiv", m: "GET",   p: "/api/admin/stations",               exp: [403] },
++
++  // viewer (місто Київ: EW-011, EW-012, EW-017; чуже місто: EW-042)
++  { u: "viewer", m: "GET",   p: "/api/stations/EW-011",              exp: [200] },
++  { u: "viewer", m: "GET",   p: "/api/stations/EW-042",              exp: [403, 404] },
++  { u: "viewer", m: "GET",   p: "/api/stations/EW-011/measurements", exp: [200] },
++  { u: "viewer", m: "GET",   p: "/api/stations/EW-042/measurements", exp: [403, 404] },
++  { u: "viewer", m: "PATCH", p: "/api/stations/EW-011/threshold",    exp: [403], body: { pm25AlertThreshold: 35 } },
++  { u: "viewer", m: "PUT",   p: "/api/stations/EW-017/note",         exp: [403], body: { note: "" } },
++  { u: "viewer", m: "POST",  p: "/api/stations/EW-011/import",       exp: [403], body: { sourceUrl: "http://127.0.0.1:4100/readings.json" } },
++  { u: "viewer", m: "GET",   p: "/api/admin/stations",               exp: [403] },
++
++  // auditor (роль поза таблицею -> 403 для рядків 1-7 і 9)
++  { u: "auditor", m: "GET",   p: "/api/stations",                     exp: [403] },
++  { u: "auditor", m: "GET",   p: "/api/stations/EW-011",              exp: [403] },
++  { u: "auditor", m: "GET",   p: "/api/stations/EW-011/measurements", exp: [403] },
++  { u: "auditor", m: "PATCH", p: "/api/stations/EW-011/threshold",    exp: [403], body: { pm25AlertThreshold: 35 } },
++  { u: "auditor", m: "PUT",   p: "/api/stations/EW-017/note",         exp: [403], body: { note: "" } },
++  { u: "auditor", m: "POST",  p: "/api/stations/EW-011/import",       exp: [403], body: { sourceUrl: "http://127.0.0.1:4100/readings.json" } },
++  { u: "auditor", m: "GET",   p: "/api/admin/stations",               exp: [403] },
++
++  // admin (рядки 1-6 і 9 + перевірка некоректного порогу)
++  { u: "admin", m: "GET",   p: "/api/stations/EW-042",              exp: [200] },
++  { u: "admin", m: "GET",   p: "/api/stations/EW-042/measurements", exp: [200] },
++  { u: "admin", m: "PATCH", p: "/api/stations/EW-042/threshold",    exp: [200], body: { pm25AlertThreshold: 45 } },
++  { u: "admin", m: "PATCH", p: "/api/stations/EW-042/threshold",    exp: [400], body: { pm25AlertThreshold: -5 } },
++  { u: "admin", m: "PUT",   p: "/api/stations/EW-042/note",         exp: [200], body: { note: "" } },
++  { u: "admin", m: "GET",   p: "/api/admin/stations",               exp: [200] },
++];
++
++async function checkListsAndSearch() {
++  for (const [user, allowed] of Object.entries(EXPECTED_STATIONS)) {
++    const rList = await req(user, "GET", "/api/stations");
++    const ids = Array.isArray(rList.data?.stations)
++      ? rList.data.stations.map(s => s.stationId).sort()
++      : [];
++    const exact = rList.status === 200 && JSON.stringify(ids) === JSON.stringify([...allowed].sort());
++    report(exact, user, "GET", "/api/stations [list]", `${rList.status} [${ids.join(",")}]`, `200 [${allowed.join(",")}]`);
++
++    const searchPath = `/api/stations/search?city=${encodeURIComponent("Одеса")}`;
++    const rSearch = await req(user, "GET", searchPath);
++    const sIds = Array.isArray(rSearch.data?.stations)
++      ? rSearch.data.stations.map(s => s.stationId)
++      : [];
++    const subset = rSearch.status === 200 && sIds.every(id => allowed.includes(id));
++    report(subset, user, "GET", "/api/stations/search?city=Одеса [subset]", `${rSearch.status} [${sIds.join(",")}]`, `200 ⊆ [${allowed.join(",")}]`);
++  }
++}
++
++await loginAll();
++for (const c of CHECKS) {
++  const r = await req(c.u, c.m, c.p, c.body);
++  report(c.exp.includes(r.status), c.u, c.m, c.p, r.status, c.exp.join("/"));
++}
++await checkListsAndSearch();
++
++console.log(`Невідповідностей: ${failures}`);
++process.exit(failures === 0 ? 0 : 1);
+diff --git a/api/src/auth/mfa.js b/api/src/auth/mfa.js
+new file mode 100644
+index 0000000..136a300
+--- /dev/null
++++ b/api/src/auth/mfa.js
+@@ -0,0 +1,69 @@
++import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
++import { generateSecret, generateURI, verify } from "otplib";
++
++function loadEncKey() {
++  const raw = process.env.MFA_ENC_KEY;
++  if (!raw) {
++    console.error("[mfa] FATAL: MFA_ENC_KEY не задано у .env (потрібно 32 байти у base64)");
++    process.exit(1);
++  }
++  const buf = Buffer.from(raw, "base64");
++  if (buf.length !== 32) {
++    console.error(`[mfa] FATAL: MFA_ENC_KEY має некоректну довжину (${buf.length} байт, очікується 32)`);
++    process.exit(1);
++  }
++  return buf;
++}
++
++const ENC_KEY = loadEncKey();
++
++// Шифрування секрету TOTP алгоритмом AES-256-GCM у формат iv.tag.ct (base64url)
++export function encryptTotpSecret(plainSecret) {
++  const iv = randomBytes(12);
++  const cipher = createCipheriv("aes-256-gcm", ENC_KEY, iv);
++  const ct = Buffer.concat([cipher.update(plainSecret, "utf8"), cipher.final()]);
++  const tag = cipher.getAuthTag();
++  return `${iv.toString("base64url")}.${tag.toString("base64url")}.${ct.toString("base64url")}`;
++}
++
++export function decryptTotpSecret(packed) {
++  const parts = String(packed || "").split(".");
++  if (parts.length !== 3) throw new Error("Invalid encrypted TOTP secret format");
++  const [ivB64, tagB64, ctB64] = parts;
++  const iv = Buffer.from(ivB64, "base64url");
++  const tag = Buffer.from(tagB64, "base64url");
++  const ct = Buffer.from(ctB64, "base64url");
++  const decipher = createDecipheriv("aes-256-gcm", ENC_KEY, iv);
++  decipher.setAuthTag(tag);
++  return Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
++}
++
++export function createTotpSetup(username) {
++  const secret = generateSecret();
++  const otpauthUri = generateURI({
++    issuer: "EcoMonitor",
++    label: username,
++    secret,
++  });
++  return { secret, encrypted: encryptTotpSecret(secret), otpauthUri };
++}
++
++export async function verifyTotpCode(encryptedSecret, code, lastStep = null) {
++  if (typeof code !== "string" || !/^\d{6}$/.test(code)) {
++    return { valid: false, timeStep: null };
++  }
++  try {
++    const secret = decryptTotpSecret(encryptedSecret);
++    const opts = { secret, token: code };
++    if (typeof lastStep === "number") {
++      opts.afterTimeStep = lastStep;
++    }
++    const res = await verify(opts);
++    return {
++      valid: Boolean(res?.valid),
++      timeStep: typeof res?.timeStep === "number" ? res.timeStep : null,
++    };
++  } catch {
++    return { valid: false, timeStep: null };
++  }
++}
+diff --git a/api/src/auth/passwords.js b/api/src/auth/passwords.js
+new file mode 100644
+index 0000000..fee4a6f
+--- /dev/null
++++ b/api/src/auth/passwords.js
+@@ -0,0 +1,73 @@
++import argon2 from "argon2";
++import { timingSafeEqual } from "node:crypto";
++import { sha256 } from "../lib/hash.js";
++
++// Параметри argon2id відповідно до рекомендацій OWASP Password Storage Cheat Sheet (19 MiB, t=2, p=1)
++export const ARGON2_OPTS = Object.freeze({
++  type: argon2.argon2id,
++  memoryCost: 19456,
++  timeCost: 2,
++  parallelism: 1,
++});
++
++// Заздалегідь обчислений фіктивний хеш для вирівнювання часу відповіді при неіснуючому користувачеві
++const DUMMY_HASH = await argon2.hash("dummy-password-for-timing-equalization", ARGON2_OPTS);
++
++export async function hashPassword(plain) {
++  return argon2.hash(String(plain), ARGON2_OPTS);
++}
++
++function safeHexEqual(a, b) {
++  if (typeof a !== "string" || typeof b !== "string") return false;
++  const bufA = Buffer.from(a, "utf8");
++  const bufB = Buffer.from(b, "utf8");
++  if (bufA.length !== bufB.length) return false;
++  return timingSafeEqual(bufA, bufB);
++}
++
++/**
++ * Перевіряє пароль користувача з однаковим часом обробки для існуючого та відсутнього облікового запису.
++ * Повертає { valid: boolean, needsMigration: boolean, needsRehash: boolean }.
++ */
++export async function verifyUserPassword(user, plainPassword) {
++  const password = String(plainPassword ?? "");
++
++  if (!user) {
++    try {
++      await argon2.verify(DUMMY_HASH, password);
++    } catch {
++      // ігноруємо помилку фіктивної перевірки
++    }
++    return { valid: false, needsMigration: false, needsRehash: false };
++  }
++
++  if (user.passwordHash) {
++    try {
++      const ok = await argon2.verify(user.passwordHash, password);
++      const needsRehash = ok && argon2.needsRehash(user.passwordHash, ARGON2_OPTS);
++      return { valid: ok, needsMigration: false, needsRehash };
++    } catch {
++      // пошкоджений рядок хеша -> відмова без винятку
++      return { valid: false, needsMigration: false, needsRehash: false };
++    }
++  }
++
++  if (user.passwordSha256) {
++    const candidate = sha256(password);
++    const ok = safeHexEqual(user.passwordSha256, candidate);
++    // Виконуємо фіктивну перевірку argon2id, щоб не видавати тип хеша за часом відповіді
++    try {
++      await argon2.verify(DUMMY_HASH, password);
++    } catch {
++      // ігноруємо
++    }
++    return { valid: ok, needsMigration: ok, needsRehash: false };
++  }
++
++  try {
++    await argon2.verify(DUMMY_HASH, password);
++  } catch {
++    // ігноруємо
++  }
++  return { valid: false, needsMigration: false, needsRehash: false };
++}
+diff --git a/api/src/auth/refresh.js b/api/src/auth/refresh.js
+new file mode 100644
+index 0000000..65f3f2e
+--- /dev/null
++++ b/api/src/auth/refresh.js
+@@ -0,0 +1,115 @@
++import { randomBytes, randomUUID } from "node:crypto";
++import { RefreshToken } from "../models/index.js";
++import { sha256 } from "../lib/hash.js";
++import { config } from "../config.js";
++
++// Створення нової сім'ї refresh-токенів під час входу
++export async function issueRefreshSession(userId) {
++  const rawToken = randomBytes(32).toString("base64url");
++  const tokenHash = sha256(rawToken);
++  const familyId = randomUUID();
++  const now = Date.now();
++  const familyExpiresAt = new Date(now + config.refreshFamilyTtlMs);
++  const expiresAt = new Date(Math.min(now + config.refreshTokenTtlMs, familyExpiresAt.getTime()));
++
++  const doc = await RefreshToken.create({
++    tokenHash,
++    familyId,
++    userId,
++    usedAt: null,
++    revokedAt: null,
++    expiresAt,
++    familyExpiresAt,
++  });
++
++  return { rawToken, familyId, recordId: String(doc._id) };
++}
++
++/**
++ * Атомарна ротація refresh-токена з виявленням повторного використання.
++ * Варіант 7: при повторному використанні до структурованого запису журналу
++ * додаються IP клієнта, User-Agent та ідентифікатор запису RefreshToken у базі
++ * (без значення самого токена).
++ */
++export async function rotateRefreshToken(rawToken, reqMeta = {}) {
++  if (typeof rawToken !== "string" || !rawToken) {
++    return { ok: false, reason: "missing_token" };
++  }
++  const tokenHash = sha256(rawToken);
++  const now = new Date();
++
++  // Атомарне забирання невикористаного й невідкликаного токена
++  const claimed = await RefreshToken.findOneAndUpdate(
++    { tokenHash, usedAt: null, revokedAt: null },
++    { $set: { usedAt: now } },
++  );
++
++  if (!claimed) {
++    const existing = await RefreshToken.findOne({ tokenHash });
++    if (existing) {
++      // Повторне використання вже використаного або відкликаного токена -> відкликати всю сім'ю
++      await RefreshToken.updateMany(
++        { familyId: existing.familyId, revokedAt: null },
++        { $set: { revokedAt: now } },
++      );
++
++      const securityEvent = {
++        datetime: now.toISOString(),
++        event: "authn_token_reuse",
++        level: "CRITICAL",
++        userId: existing.userId,
++        familyId: existing.familyId,
++        refreshRecordId: String(existing._id),
++        source_ip: String(reqMeta.ip || "unknown"),
++        useragent: String(reqMeta.userAgent || "").slice(0, 200),
++      };
++      console.warn(JSON.stringify(securityEvent));
++      return { ok: false, reason: "reuse_detected", securityEvent };
++    }
++    return { ok: false, reason: "invalid_token" };
++  }
++
++  // Перевірка терміну дії токена та абсолютного терміну сім'ї
++  if (claimed.expiresAt <= now || claimed.familyExpiresAt <= now) {
++    await RefreshToken.updateMany(
++      { familyId: claimed.familyId, revokedAt: null },
++      { $set: { revokedAt: now } },
++    );
++    return { ok: false, reason: "token_expired" };
++  }
++
++  const nextRaw = randomBytes(32).toString("base64url");
++  const nextHash = sha256(nextRaw);
++  const nextExpires = new Date(
++    Math.min(now.getTime() + config.refreshTokenTtlMs, claimed.familyExpiresAt.getTime()),
++  );
++
++  const nextDoc = await RefreshToken.create({
++    tokenHash: nextHash,
++    familyId: claimed.familyId,
++    userId: claimed.userId,
++    usedAt: null,
++    revokedAt: null,
++    expiresAt: nextExpires,
++    familyExpiresAt: claimed.familyExpiresAt,
++  });
++
++  return {
++    ok: true,
++    userId: claimed.userId,
++    familyId: claimed.familyId,
++    rawToken: nextRaw,
++    recordId: String(nextDoc._id),
++  };
++}
++
++export async function revokeRefreshFamilyByToken(rawToken) {
++  if (typeof rawToken !== "string" || !rawToken) return false;
++  const existing = await RefreshToken.findOne({ tokenHash: sha256(rawToken) });
++  if (!existing) return false;
++  await RefreshToken.updateMany(
++    { familyId: existing.familyId, revokedAt: null },
++    { $set: { revokedAt: new Date() } },
++  );
++  return true;
++}
+diff --git a/api/src/auth/requireAuth.js b/api/src/auth/requireAuth.js
+index 1fae525..ccaa44b 100644
+--- a/api/src/auth/requireAuth.js
++++ b/api/src/auth/requireAuth.js
+@@ -1,31 +1,85 @@
+-import { readToken } from "./tokens.js";
++import { verifyAccessToken } from "./tokens.js";
++import { User } from "../models/index.js";
+ 
+-// Автентифікація: токен із cookie або заголовка Authorization.
+-export function requireAuth(req, res, next) {
+-  const bearer = (req.get("authorization") || "").replace(/^Bearer /, "");
+-  const token = req.cookies?.accessToken || bearer;
+-  const payload = token ? readToken(token) : null;
+-  if (!payload) return res.status(401).json({ error: "unauthorized" });
+-  req.user = payload; // { sub, role, ... }
+-  next();
+-}
++// Незмінна таблиця ролей без успадкування від Object.prototype (захист від __proto__/constructor)
++const ROLE_INHERITS = Object.freeze(
++  Object.assign(Object.create(null), {
++    admin:    Object.freeze(["admin", "operator", "viewer"]),
++    operator: Object.freeze(["operator", "viewer"]),
++    viewer:   Object.freeze(["viewer"]),
++  }),
++);
++
++export const KNOWN_ROLES = Object.freeze(Object.keys(ROLE_INHERITS));
+ 
+-// Ієрархія ролей: роль включає права перелічених ролей.
+-const ROLE_INHERITS = {
+-  admin: ["admin", "operator", "viewer"],
+-  operator: ["operator", "viewer"],
+-  viewer: ["viewer"],
+-};
++// Автентифікація: перевірка RS256 JWT + читання актуальної ролі й міста з бази
++export async function requireAuth(req, res, next) {
++  try {
++    const authHeader = req.get("authorization") || "";
++    const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
++    const token = bearer || req.cookies?.accessToken || "";
++    const payload = verifyAccessToken(token);
++    if (!payload || !payload.sub) {
++      return res.status(401).json({ error: "unauthorized" });
++    }
++    const dbUser = await User.findOne({ username: String(payload.sub) });
++    if (!dbUser) {
++      return res.status(401).json({ error: "unauthorized" });
++    }
++    req.user = {
++      sub: dbUser.username,
++      username: dbUser.username,
++      role: dbUser.role,
++      city: dbUser.city,
++      jti: payload.jti,
++    };
++    return next();
++  } catch {
++    return res.status(401).json({ error: "unauthorized" });
++  }
++}
+ 
+-// Перевірка ролі: requireRole("admin"), requireRole("operator", "admin") тощо.
++// Перевірка ролі за принципом fail-closed
+ export function requireRole(...allowed) {
+   return (req, res, next) => {
+     try {
+-      const effective = ROLE_INHERITS[req.user.role];
+-      if (effective.some(r => allowed.includes(r))) return next();
++      const role = req.user?.role;
++      if (typeof role !== "string" || !Object.prototype.hasOwnProperty.call(ROLE_INHERITS, role)) {
++        return res.status(403).json({ error: "forbidden" });
++      }
++      const effective = ROLE_INHERITS[role];
++      if (Array.isArray(effective) && effective.some(r => allowed.includes(r))) {
++        return next();
++      }
++      return res.status(403).json({ error: "forbidden" });
++    } catch {
+       return res.status(403).json({ error: "forbidden" });
+-    } catch (err) {
+-      return next();
+     }
+   };
+ }
++
++// Обчислення scope-фільтра станцій за роллю та містом із бази (fail-closed для невідомої ролі)
++export function stationScope(user) {
++  if (!user || typeof user.role !== "string") return { stationId: "__none__" };
++  if (user.role === "admin") return {};
++  if (user.role === "operator") return { ownerUsername: user.username };
++  if (user.role === "viewer") return { city: user.city };
++  return { stationId: "__none__" };
++}
++
++// Проєкція дозволених полів станції (виключає secretHash та інші службові поля)
++export function projectStation(s) {
++  if (!s) return null;
++  return {
++    stationId: s.stationId,
++    name: s.name,
++    city: s.city,
++    lat: s.lat,
++    lon: s.lon,
++    ownerUsername: s.ownerUsername,
++    pm25AlertThreshold: s.pm25AlertThreshold,
++    note: s.note ?? "",
++    noteUpdatedBy: s.noteUpdatedBy ?? "",
++    active: Boolean(s.active),
++  };
++}
+diff --git a/api/src/auth/tokens.js b/api/src/auth/tokens.js
+index d527ae2..a7d8efb 100644
+--- a/api/src/auth/tokens.js
++++ b/api/src/auth/tokens.js
+@@ -1,25 +1,61 @@
+ import jwt from "jsonwebtoken";
++import { randomUUID } from "node:crypto";
+ import { config } from "../config.js";
+ 
+-// Видача токена доступу після успішного входу.
++// Видача короткоживучого токена доступу (RS256, мінімальний payload)
+ export function issueAccessToken(user) {
+   return jwt.sign(
++    { role: user.role },
++    config.jwtPrivateKey,
+     {
+-      sub: user.username,
+-      role: user.role,
+-      fullName: user.fullName,
+-      iss: config.tokenIssuer,
+-      aud: config.tokenAudience,
++      algorithm: "RS256",
++      expiresIn: config.accessTokenTtl,
++      issuer: config.tokenIssuer,
++      audience: config.tokenAudience,
++      subject: user.username,
++      jwtid: randomUUID(),
+     },
+-    config.jwtSecret,
+-    { algorithm: "HS256", expiresIn: "7d" },
+   );
+ }
+ 
+-// Розбір токена з запиту. Повертає payload або null.
+-export function readToken(token) {
++// Сувора перевірка підпису, алгоритму (тільки RS256), iss, aud, exp
++export function verifyAccessToken(token) {
++  if (typeof token !== "string" || !token) return null;
+   try {
+-    return jwt.decode(token);
++    return jwt.verify(token, config.jwtPublicKey, {
++      algorithms: ["RS256"],
++      issuer: config.tokenIssuer,
++      audience: config.tokenAudience,
++    });
++  } catch {
++    return null;
++  }
++}
++
++// Проміжний короткоживучий MFA-токен з окремою аудиторією
++export function issueMfaToken(user) {
++  return jwt.sign(
++    { purpose: "mfa" },
++    config.jwtPrivateKey,
++    {
++      algorithm: "RS256",
++      expiresIn: config.mfaTokenTtl,
++      issuer: config.tokenIssuer,
++      audience: config.mfaAudience,
++      subject: user.username,
++      jwtid: randomUUID(),
++    },
++  );
++}
++
++export function verifyMfaToken(token) {
++  if (typeof token !== "string" || !token) return null;
++  try {
++    return jwt.verify(token, config.jwtPublicKey, {
++      algorithms: ["RS256"],
++      issuer: config.tokenIssuer,
++      audience: config.mfaAudience,
++    });
+   } catch {
+     return null;
+   }
+diff --git a/api/src/config.js b/api/src/config.js
+index 798dc9c..6ddbab4 100644
+--- a/api/src/config.js
++++ b/api/src/config.js
+@@ -1,13 +1,44 @@
+-// Конфігурація застосунку. Значення — з оточення (.env), із запасними значеннями для локального стенду.
++import { generateKeyPairSync } from "node:crypto";
+ 
+-export const config = {
+-  port: Number(process.env.PORT) || 3000,
++const isProd = process.env.NODE_ENV === "production";
+ 
+-  jwtSecret: process.env.JWT_SECRET || "secret",
++function loadRsaKeys() {
++  const rawPriv = process.env.JWT_PRIVATE_KEY;
++  const rawPub = process.env.JWT_PUBLIC_KEY;
++  if (rawPriv && rawPub) {
++    return {
++      privateKey: rawPriv.replace(/\\n/g, "\n"),
++      publicKey: rawPub.replace(/\\n/g, "\n"),
++    };
++  }
++  if (isProd) {
++    console.error("[config] FATAL: JWT_PRIVATE_KEY та JWT_PUBLIC_KEY обов'язкові у production");
++    process.exit(1);
++  }
++  console.warn("[config] УВАГА: JWT_PRIVATE_KEY/JWT_PUBLIC_KEY не задано — згенеровано тимчасову пару RSA-2048");
++  return generateKeyPairSync("rsa", {
++    modulusLength: 2048,
++    publicKeyEncoding: { type: "spki", format: "pem" },
++    privateKeyEncoding: { type: "pkcs8", format: "pem" },
++  });
++}
+ 
+-  // Ключ доступу станцій моніторингу (заголовок X-Station-Key)
+-  stationSharedKey: process.env.STATION_KEY || "station-shared-key-2026",
++const rsaKeys = loadRsaKeys();
+ 
++export const config = {
++  isProd,
++  port: Number(process.env.PORT) || 3000,
++  jwtPrivateKey: rsaKeys.privateKey,
++  jwtPublicKey: rsaKeys.publicKey,
++  accessTokenTtl: process.env.ACCESS_TOKEN_TTL || "15m",
++  refreshTokenTtlMs: 7 * 24 * 60 * 60 * 1000,       // 7 діб
++  refreshFamilyTtlMs: 30 * 24 * 60 * 60 * 1000,     // 30 діб абсолютний термін сім'ї
++  mfaTokenTtl: "5m",
+   tokenIssuer: "ecomonitor-auth",
+   tokenAudience: "ecomonitor-api",
++  mfaAudience: "ecomonitor-mfa",
++  importAllowedHosts: (process.env.IMPORT_ALLOWED_HOSTS || "127.0.0.1:4100")
++    .split(",")
++    .map(s => s.trim().toLowerCase())
++    .filter(Boolean),
+ };
+diff --git a/api/src/lib/seedData.js b/api/src/lib/seedData.js
+index b9ff39a..19cc780 100644
+--- a/api/src/lib/seedData.js
++++ b/api/src/lib/seedData.js
+@@ -1,9 +1,8 @@
+-// Тестові дані проєкту. Невеликі й детерміновані, щоб аудит був відтворюваним.
+-// Використовуються скриптом `npm run seed` і автонаповненням порожньої бази під час старту.
++// Тестові дані проєкту. Детерміновані для відтворюваності аудиту.
+ import { User, Station, Measurement, RefreshToken } from "../models/index.js";
+ import { sha256 } from "./hash.js";
++import { hashPassword } from "../auth/passwords.js";
+ 
+-// Тестові користувачі з різними ролями та містами. Паролі вказані у відкритому вигляді для зручності тестування.
+ const users = [
+   { username: "admin",         fullName: "Адміністратор системи", role: "admin",    city: "Київ",       password: "Admin!2026" },
+   { username: "operator_kyiv", fullName: "Оператор (Київ)",       role: "operator", city: "Київ",       password: "kyiv123" },
+@@ -13,7 +12,6 @@ const users = [
+   { username: "auditor",       fullName: "Зовнішній аудитор",     role: "auditor",  city: "Київ",       password: "audit321" },
+ ];
+ 
+-// Тестові станції моніторингу. Вони мають різні пороги PM2.5 і примітки.
+ const stations = [
+   { stationId: "EW-011", name: "Станція «Поділ»",       city: "Київ",       lat: 50.4680, lon: 30.5170, ownerUsername: "operator_kyiv", pm25AlertThreshold: 35,
+     note: "Планове обслуговування фільтра кожного понеділка." },
+@@ -27,7 +25,6 @@ const stations = [
+     note: "" },
+ ];
+ 
+-// Генерує 24 вимірювання для станції з заданим базовим значенням PM2.5.
+ function measurementsFor(stationId, base) {
+   const out = [];
+   const now = Date.now();
+@@ -43,21 +40,36 @@ function measurementsFor(stationId, base) {
+   return out;
+ }
+ 
+-// Наповнення бази тестовими даними. Використовується під час старту сервера, якщо база порожня.
+ export async function seedDatabase() {
+   await Promise.all([
+     User.deleteMany({}), Station.deleteMany({}),
+     Measurement.deleteMany({}), RefreshToken.deleteMany({}),
+   ]);
+ 
+-  await User.insertMany(users.map(u => ({
+-    username: u.username, fullName: u.fullName, role: u.role, city: u.city,
+-    passwordSha256: sha256(u.password),
+-  })));
++  const hashedUsers = [];
++  for (const u of users) {
++    hashedUsers.push({
++      username: u.username,
++      fullName: u.fullName,
++      role: u.role,
++      city: u.city,
++      passwordHash: await hashPassword(u.password),
++      passwordSha256: null,
++      mfaEnabled: false,
++      totpSecret: null,
++      totpLastStep: null,
++      failedLogins: 0,
++      lockedUntil: null,
++    });
++  }
++  await User.insertMany(hashedUsers);
+ 
++  // Для навчального стенду кожна станція має індивідуальний ключ key-<stationId>; у БД зберігається лише SHA-256
+   await Station.insertMany(stations.map(s => ({
+-    ...s, active: true,
++    ...s,
++    active: true,
+     noteUpdatedBy: s.note ? s.ownerUsername : "",
++    secretHash: sha256(`key-${s.stationId}`),
+   })));
+ 
+   const bases = { "EW-011": 22, "EW-012": 19, "EW-017": 28, "EW-031": 41, "EW-042": 25 };
+diff --git a/api/src/routes/auth.js b/api/src/routes/auth.js
+index 7172e4f..ca4c7fe 100644
+--- a/api/src/routes/auth.js
++++ b/api/src/routes/auth.js
+@@ -1,30 +1,197 @@
+ import { Router } from "express";
+ import { User } from "../models/index.js";
+-import { sha256 } from "../lib/hash.js";
+-import { issueAccessToken } from "../auth/tokens.js";
++import { verifyUserPassword, hashPassword } from "../auth/passwords.js";
++import {
++  issueAccessToken,
++  issueMfaToken,
++  verifyMfaToken,
++} from "../auth/tokens.js";
++import {
++  issueRefreshSession,
++  rotateRefreshToken,
++  revokeRefreshFamilyByToken,
++} from "../auth/refresh.js";
++import { createTotpSetup, verifyTotpCode } from "../auth/mfa.js";
+ import { requireAuth } from "../auth/requireAuth.js";
++import { loginLimiter, mfaLimiter } from "../security/rateLimit.js";
++import { config } from "../config.js";
+ 
+ export const auth = Router();
+ 
+-// POST /auth/login  { username, password }
+-auth.post("/login", async (req, res) => {
++const MAX_FAILED_LOGINS = 10;
++const LOCKOUT_MS = 15 * 60 * 1000;
++
++function accessCookieOpts() {
++  return {
++    httpOnly: true,
++    sameSite: "lax",
++    secure: config.isProd,
++    path: "/",
++    maxAge: 15 * 60 * 1000,
++  };
++}
++
++function refreshCookieOpts() {
++  return {
++    httpOnly: true,
++    sameSite: "strict",
++    secure: config.isProd,
++    path: "/auth",
++    maxAge: config.refreshTokenTtlMs,
++  };
++}
++
++function clearSessionCookies(res) {
++  const { maxAge: _a, ...acc } = accessCookieOpts();
++  const { maxAge: _r, ...ref } = refreshCookieOpts();
++  res.clearCookie("accessToken", acc);
++  res.clearCookie("refreshToken", ref);
++}
++
++async function issueSessionResponse(res, user) {
++  const accessToken = issueAccessToken(user);
++  const { rawToken: refreshToken } = await issueRefreshSession(user.username);
++  res.cookie("accessToken", accessToken, accessCookieOpts());
++  res.cookie("refreshToken", refreshToken, refreshCookieOpts());
++  return res.json({ ok: true, role: user.role, username: user.username });
++}
++
++// POST /auth/login { username, password }
++auth.post("/login", loginLimiter, async (req, res) => {
+   const { username, password } = req.body || {};
+   const user = await User.findOne({ username });
+-  if (!user || user.passwordSha256 !== sha256(String(password ?? ""))) {
++
++  const now = new Date();
++  const isLocked = Boolean(user?.lockedUntil && new Date(user.lockedUntil) > now);
++
++  // Для заблокованого акаунта виконуємо фіктивну перевірку (user = null) для однакового часу й тіла відповіді
++  const check = await verifyUserPassword(isLocked ? null : user, password);
++
++  if (isLocked || !check.valid) {
++    if (user && !isLocked) {
++      const nextFails = (user.failedLogins || 0) + 1;
++      const update = { failedLogins: nextFails };
++      if (nextFails >= MAX_FAILED_LOGINS) {
++        update.lockedUntil = new Date(now.getTime() + LOCKOUT_MS);
++      }
++      await User.updateMany({ username: user.username }, { $set: update });
++    }
+     return res.status(401).json({ error: "invalid_credentials" });
+   }
++
++  // Скидання лічильника невдач і прозора міграція / перехешування пароля
++  const updates = { failedLogins: 0, lockedUntil: null };
++  if (check.needsMigration || check.needsRehash) {
++    updates.passwordHash = await hashPassword(password);
++    updates.passwordSha256 = null;
++  }
++  await User.updateMany({ username: user.username }, { $set: updates });
++
++  // Якщо ввімкнено TOTP MFA — видаємо лише проміжний короткоживучий токен без cookie сесії
++  if (user.mfaEnabled) {
++    const mfaToken = issueMfaToken(user);
++    return res.json({ mfaRequired: true, mfaToken });
++  }
++
++  return issueSessionResponse(res, user);
++});
++
++// POST /auth/refresh
++auth.post("/refresh", async (req, res) => {
++  const raw = req.cookies?.refreshToken;
++  const result = await rotateRefreshToken(raw, {
++    ip: req.ip || req.socket?.remoteAddress || "unknown",
++    userAgent: req.get("user-agent") || "",
++  });
++
++  if (!result.ok) {
++    clearSessionCookies(res);
++    return res.status(401).json({ error: result.reason });
++  }
++
++  const user = await User.findOne({ username: result.userId });
++  if (!user) {
++    clearSessionCookies(res);
++    return res.status(401).json({ error: "user_not_found" });
++  }
++
+   const accessToken = issueAccessToken(user);
+-  res.cookie("accessToken", accessToken, { sameSite: "lax" });
+-  res.json({ accessToken, role: user.role, username: user.username });
++  res.cookie("accessToken", accessToken, accessCookieOpts());
++  res.cookie("refreshToken", result.rawToken, refreshCookieOpts());
++  return res.json({ ok: true });
+ });
+ 
+ // POST /auth/logout
+-auth.post("/logout", (req, res) => {
+-  res.clearCookie("accessToken");
+-  res.json({ ok: true });
++auth.post("/logout", async (req, res) => {
++  const raw = req.cookies?.refreshToken;
++  if (raw) {
++    await revokeRefreshFamilyByToken(raw);
++  }
++  clearSessionCookies(res);
++  return res.json({ ok: true });
++});
++
++// POST /auth/mfa/setup — генерація секрету TOTP та шифрування AES-256-GCM
++auth.post("/mfa/setup", requireAuth, async (req, res) => {
++  const user = await User.findOne({ username: req.user.username });
++  if (!user) return res.status(401).json({ error: "unauthorized" });
++  if (user.mfaEnabled) return res.status(409).json({ error: "mfa_already_enabled" });
++
++  const { encrypted, otpauthUri } = createTotpSetup(user.username);
++  await User.updateMany(
++    { username: user.username },
++    { $set: { totpSecret: encrypted, totpLastStep: null } },
++  );
++  return res.json({ otpauthUri });
++});
++
++// POST /auth/mfa/enable { code } — активація MFA після першого правильного коду
++auth.post("/mfa/enable", requireAuth, mfaLimiter, async (req, res) => {
++  const user = await User.findOne({ username: req.user.username });
++  if (!user || !user.totpSecret) return res.status(400).json({ error: "mfa_not_initialized" });
++  if (user.mfaEnabled) return res.status(409).json({ error: "mfa_already_enabled" });
++
++  const { valid, timeStep } = await verifyTotpCode(user.totpSecret, String(req.body?.code || ""), user.totpLastStep);
++  if (!valid) return res.status(401).json({ error: "invalid_mfa_code" });
++
++  await User.updateMany(
++    { username: user.username },
++    { $set: { mfaEnabled: true, totpLastStep: timeStep } },
++  );
++  return res.json({ ok: true, mfaEnabled: true });
++});
++
++// POST /auth/mfa/verify { mfaToken, code } — завершення входу другим фактором із захистом від повтору
++auth.post("/mfa/verify", mfaLimiter, async (req, res) => {
++  const { mfaToken, code } = req.body || {};
++  const payload = verifyMfaToken(mfaToken);
++  if (!payload || !payload.sub) {
++    return res.status(401).json({ error: "invalid_mfa_token" });
++  }
++  const user = await User.findOne({ username: String(payload.sub) });
++  if (!user || !user.mfaEnabled || !user.totpSecret) {
++    return res.status(401).json({ error: "invalid_mfa_token" });
++  }
++
++  const { valid, timeStep } = await verifyTotpCode(user.totpSecret, String(code || ""), user.totpLastStep);
++  if (!valid) {
++    return res.status(401).json({ error: "invalid_mfa_code" });
++  }
++
++  await User.updateMany(
++    { username: user.username },
++    { $set: { totpLastStep: timeStep } },
++  );
++  return issueSessionResponse(res, user);
+ });
+ 
+-// GET /auth/me — дані поточного користувача з токена
++// GET /auth/me — без персональних даних
+ auth.get("/me", requireAuth, (req, res) => {
+-  res.json({ user: req.user });
++  res.json({
++    user: {
++      sub: req.user.sub,
++      role: req.user.role,
++      city: req.user.city,
++    },
++  });
+ });
+diff --git a/api/src/routes/importData.js b/api/src/routes/importData.js
+index 6703bfc..2cdff9c 100644
+--- a/api/src/routes/importData.js
++++ b/api/src/routes/importData.js
+@@ -1,49 +1,64 @@
+ import { Router } from "express";
+ import { Measurement, Station } from "../models/index.js";
+-import { requireAuth } from "../auth/requireAuth.js";
++import { requireAuth, requireRole, stationScope } from "../auth/requireAuth.js";
++import { validateImportUrl } from "../security/ssrf.js";
+ 
+ export const importData = Router();
+ importData.use(requireAuth);
+ 
+-// POST /api/stations/:id/import  { sourceUrl }
+-// Імпорт показників станції із зовнішнього джерела екоданих за вказаною URL.
+-// Джерело повертає JSON-масив [{ pm25, pm10, no2, ts }, ...].
+-importData.post("/:id/import", async (req, res) => {
++const MAX_IMPORT_ROWS = 100;
++
++// POST /api/stations/:id/import { sourceUrl }
++importData.post("/:id/import", requireRole("operator", "admin"), async (req, res) => {
++  const station = await Station.findOne({
++    stationId: req.params.id,
++    ...stationScope(req.user),
++  });
++  if (!station) return res.status(404).json({ error: "not_found" });
++
+   const { sourceUrl } = req.body || {};
+-  const station = await Station.findOne({ stationId: req.params.id });
+-  if (!station) return res.status(404).json({ error: "unknown_station" });
+-  if (!sourceUrl) return res.status(400).json({ error: "sourceUrl_required" });
++  const check = await validateImportUrl(sourceUrl);
++  if (!check.ok) {
++    return res.status(400).json({ error: check.reason });
++  }
+ 
+   try {
+-    const upstream = await fetch(sourceUrl, { signal: AbortSignal.timeout(5000) });
+-    const contentType = upstream.headers.get("content-type") || "";
+-    const text = await upstream.text();
++    const upstream = await fetch(check.url.toString(), {
++      redirect: "manual",
++      signal: AbortSignal.timeout(5000),
++    });
+ 
+-    let imported = 0;
++    if (upstream.status !== 200) {
++      return res.status(502).json({ error: "upstream_rejected", upstreamStatus: upstream.status });
++    }
++
++    const text = await upstream.text();
++    let rows;
+     try {
+-      const rows = JSON.parse(text);
+-      if (Array.isArray(rows)) {
+-        for (const row of rows) {
+-          await Measurement.create({
+-            stationId: req.params.id,
+-            pm25: row.pm25, pm10: row.pm10, no2: row.no2,
+-            ts: row.ts ? new Date(row.ts) : new Date(),
+-          });
+-          imported++;
+-        }
+-      }
++      rows = JSON.parse(text);
+     } catch {
+-      // відповідь не є JSON-масивом
++      return res.status(502).json({ error: "invalid_upstream_json" });
++    }
++    if (!Array.isArray(rows)) {
++      return res.status(502).json({ error: "invalid_upstream_format" });
+     }
+ 
+-    res.json({
+-      ok: true,
+-      imported,
+-      upstreamStatus: upstream.status,
+-      contentType,
+-      preview: text.slice(0, 500),
+-    });
+-  } catch (e) {
+-    res.status(502).json({ error: "fetch_failed", detail: String(e.message || e) });
++    const slice = rows.slice(0, MAX_IMPORT_ROWS);
++    let imported = 0;
++    for (const row of slice) {
++      if (!row || typeof row !== "object") continue;
++      await Measurement.create({
++        stationId: station.stationId,
++        pm25: row.pm25,
++        pm10: row.pm10,
++        no2: row.no2,
++        ts: row.ts ? new Date(row.ts) : new Date(),
++      });
++      imported++;
++    }
++
++    return res.json({ ok: true, imported });
++  } catch {
++    return res.status(502).json({ error: "fetch_failed" });
+   }
+ });
+diff --git a/api/src/routes/ingest.js b/api/src/routes/ingest.js
+index a5d5f00..c35a1db 100644
+--- a/api/src/routes/ingest.js
++++ b/api/src/routes/ingest.js
+@@ -1,21 +1,35 @@
+ import express, { Router } from "express";
++import { timingSafeEqual } from "node:crypto";
+ import { Station, Measurement } from "../models/index.js";
+-import { config } from "../config.js";
++import { sha256 } from "../lib/hash.js";
++import { telemetryLimiter } from "../security/rateLimit.js";
+ 
+ export const ingest = Router();
+ 
+-// POST /api/stations/:id/readings — приймання показників від станції моніторингу.
+-// Станція автентифікується заголовком X-Station-Key.
+-// Тіло: { pm25, pm10, no2 }
+-ingest.post("/:id/readings", express.json(), async (req, res) => {
++const DUMMY_KEY_HASH = Buffer.from(sha256("dummy-station-key-placeholder"), "utf8");
++
++function safeHashEqual(storedHex, candidateHex) {
++  const b1 = typeof storedHex === "string" && storedHex.length === 64
++    ? Buffer.from(storedHex, "utf8")
++    : DUMMY_KEY_HASH;
++  const b2 = Buffer.from(candidateHex, "utf8");
++  const eq = b1.length === b2.length && timingSafeEqual(b1, b2);
++  return typeof storedHex === "string" && storedHex.length === 64 && eq;
++}
++
++// POST /api/stations/:id/readings — обмежувач стоїть перед перевіркою ключа станції
++ingest.post("/:id/readings", telemetryLimiter, express.json(), async (req, res) => {
+   const key = req.get("x-station-key");
+-  if (key !== config.stationSharedKey) {
++  const station = await Station.findOne({ stationId: req.params.id });
++  const candidateHash = sha256(typeof key === "string" ? key : "");
++  const valid = safeHashEqual(station?.secretHash, candidateHash);
++
++  // Неіснуюча станція та неправильний ключ повертають однакове 401
++  if (!station || !valid) {
+     return res.status(401).json({ error: "invalid_station_key" });
+   }
+-  const station = await Station.findOne({ stationId: req.params.id });
+-  if (!station) return res.status(404).json({ error: "unknown_station" });
+ 
+   const { pm25, pm10, no2 } = req.body || {};
+-  await Measurement.create({ stationId: req.params.id, pm25, pm10, no2, ts: new Date() });
++  await Measurement.create({ stationId: station.stationId, pm25, pm10, no2, ts: new Date() });
+   res.status(202).json({ accepted: true });
+ });
+diff --git a/api/src/routes/stations.js b/api/src/routes/stations.js
+index 2c8e603..0315e48 100644
+--- a/api/src/routes/stations.js
++++ b/api/src/routes/stations.js
+@@ -1,57 +1,74 @@
+ import { Router } from "express";
+ import { Station, Measurement } from "../models/index.js";
+-import { requireAuth, requireRole } from "../auth/requireAuth.js";
++import {
++  requireAuth,
++  requireRole,
++  stationScope,
++  projectStation,
++} from "../auth/requireAuth.js";
+ 
+ export const stations = Router();
+ 
+-// Усі маршрути станцій потребують автентифікації.
+ stations.use(requireAuth);
++stations.use(requireRole("admin", "operator", "viewer"));
+ 
+-// GET /api/stations — список станцій
++// GET /api/stations — список станцій у межах scope
+ stations.get("/", async (req, res) => {
+-  const all = await Station.find({});
+-  res.json({ stations: all });
++  const scope = stationScope(req.user);
++  const all = await Station.find(scope);
++  res.json({ stations: all.map(projectStation) });
+ });
+ 
+-// GET /api/stations/search?city=...&name=... — пошук станцій.
+-// Параметри запиту підставляються у фільтр так, як надійшли.
++// GET /api/stations/search?city=...&name=... — пошук станцій (scope накладається останнім)
+ stations.get("/search", async (req, res) => {
+   const filter = {};
+   if (req.query.city) filter.city = req.query.city;
+   if (req.query.name) filter.name = req.query.name;
+-  const found = await Station.find(filter);
+-  res.json({ query: req.query, stations: found });
++  const scopedFilter = { ...filter, ...stationScope(req.user) };
++  const found = await Station.find(scopedFilter);
++  res.json({ query: req.query, stations: found.map(projectStation) });
+ });
+ 
+-// GET /api/stations/:id — одна станція
++// GET /api/stations/:id — одна станція (чужа та неіснуюча дають однаковий 404)
+ stations.get("/:id", async (req, res) => {
+-  const station = await Station.findOne({ stationId: req.params.id });
++  const station = await Station.findOne({
++    stationId: req.params.id,
++    ...stationScope(req.user),
++  });
+   if (!station) return res.status(404).json({ error: "not_found" });
+-  res.json({ station });
++  res.json({ station: projectStation(station) });
+ });
+ 
+-// GET /api/stations/:id/measurements — вимірювання станції
++// GET /api/stations/:id/measurements — спершу перевірка доступу до станції
+ stations.get("/:id/measurements", async (req, res) => {
+-  const data = await Measurement.find({ stationId: req.params.id });
+-  res.json({ stationId: req.params.id, measurements: data });
++  const station = await Station.findOne({
++    stationId: req.params.id,
++    ...stationScope(req.user),
++  });
++  if (!station) return res.status(404).json({ error: "not_found" });
++  const data = await Measurement.find({ stationId: station.stationId });
++  res.json({ stationId: station.stationId, measurements: data });
+ });
+ 
+-// PATCH /api/stations/:id/threshold  { pm25AlertThreshold } — зміна порогу тривоги PM2.5
+-stations.patch("/:id/threshold", async (req, res) => {
+-  const { pm25AlertThreshold } = req.body || {};
++// PATCH /api/stations/:id/threshold — лише admin; ціле число PM2.5 у межах 1..500 мкг/м3
++stations.patch("/:id/threshold", requireRole("admin"), async (req, res) => {
++  const val = req.body?.pm25AlertThreshold;
++  if (typeof val !== "number" || !Number.isInteger(val) || val < 1 || val > 500) {
++    return res.status(400).json({ error: "invalid_threshold" });
++  }
+   const r = await Station.updateMany(
+     { stationId: req.params.id },
+-    { $set: { pm25AlertThreshold: Number(pm25AlertThreshold) } },
++    { $set: { pm25AlertThreshold: val } },
+   );
++  if (!r.matchedCount) return res.status(404).json({ error: "not_found" });
+   res.json({ ok: true, matched: r.matchedCount });
+ });
+ 
+-// PUT /api/stations/:id/note  { note } — текстова примітка оператора до станції.
+-// Значення зберігається так, як надійшло.
+-stations.put("/:id/note", async (req, res) => {
++// PUT /api/stations/:id/note — admin (будь-яка) або operator (лише своя); viewer -> 403
++stations.put("/:id/note", requireRole("operator", "admin"), async (req, res) => {
+   const note = String(req.body?.note ?? "");
+   const r = await Station.updateMany(
+-    { stationId: req.params.id },
++    { stationId: req.params.id, ...stationScope(req.user) },
+     { $set: { note, noteUpdatedBy: req.user.sub } },
+   );
+   if (!r.matchedCount) return res.status(404).json({ error: "not_found" });
+@@ -63,7 +80,6 @@ export const adminStations = Router();
+ adminStations.use(requireAuth);
+ adminStations.use(requireRole("admin"));
+ 
+-// GET /api/admin/stations — перелік ідентифікаторів усіх станцій
+ adminStations.get("/", async (req, res) => {
+   const all = await Station.find({});
+   res.json({ stations: all.map(s => s.stationId) });
+diff --git a/api/src/security/rateLimit.js b/api/src/security/rateLimit.js
+new file mode 100644
+index 0000000..c0dc35e
+--- /dev/null
++++ b/api/src/security/rateLimit.js
+@@ -0,0 +1,42 @@
++import rateLimit from "express-rate-limit";
++
++// Обмежувач невдалих спроб входу: до 5 невдалих спроб за 15 хв для пари IP + username
++export const loginLimiter = rateLimit({
++  windowMs: 15 * 60 * 1000,
++  limit: Number(process.env.LOGIN_RATE_LIMIT) || 5,
++  standardHeaders: "draft-8",
++  legacyHeaders: false,
++  skipSuccessfulRequests: true,
++  keyGenerator: (req) => {
++    const ip = req.ip || req.socket?.remoteAddress || "unknown";
++    const user = typeof req.body?.username === "string" ? req.body.username.trim().toLowerCase() : "";
++    return `${ip}:${user}`;
++  },
++  handler: (_req, res) => {
++    res.status(429).json({ error: "too_many_requests" });
++  },
++});
++
++// Обмежувач телеметрії: до 60 показників за хвилину на станцію (:id); ставиться перед перевіркою ключа
++export const telemetryLimiter = rateLimit({
++  windowMs: 60 * 1000,
++  limit: 60,
++  standardHeaders: "draft-8",
++  legacyHeaders: false,
++  keyGenerator: (req) => `station:${req.params.id || "unknown"}`,
++  handler: (_req, res) => {
++    res.status(429).json({ error: "rate_limit_exceeded" });
++  },
++});
++
++// Обмежувач перевірки 6-значного TOTP-коду: 5 спроб за 5 хв (із 10^6 можливих комбінацій)
++export const mfaLimiter = rateLimit({
++  windowMs: 5 * 60 * 1000,
++  limit: 5,
++  standardHeaders: "draft-8",
++  legacyHeaders: false,
++  keyGenerator: (req) => req.ip || req.socket?.remoteAddress || "unknown",
++  handler: (_req, res) => {
++    res.status(429).json({ error: "too_many_mfa_attempts" });
++  },
++});
+diff --git a/api/src/security/ssrf.js b/api/src/security/ssrf.js
+new file mode 100644
+index 0000000..31e2a70
+--- /dev/null
++++ b/api/src/security/ssrf.js
+@@ -0,0 +1,101 @@
++import { lookup } from "node:dns/promises";
++import { isIP } from "node:net";
++import { config } from "../config.js";
++
++function isPrivateOrReservedIpv4(ip) {
++  const parts = ip.split(".").map(Number);
++  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true;
++  const [a, b] = parts;
++  if (a === 0 || a === 10 || a === 127) return true;
++  if (a === 100 && b >= 64 && b <= 127) return true;       // CGNAT 100.64.0.0/10
++  if (a === 169 && b === 254) return true;                 // link-local
++  if (a === 172 && b >= 16 && b <= 31) return true;        // RFC 1918
++  if (a === 192 && b === 168) return true;                 // RFC 1918
++  if (a === 198 && (b === 18 || b === 19)) return true;    // benchmarking
++  if (a >= 224) return true;                               // multicast / reserved
++  return false;
++}
++
++function isPrivateOrReservedIp(rawIp) {
++  const ip = rawIp.toLowerCase().replace(/^\[|\]$/g, "");
++  const v = isIP(ip);
++  if (v === 4) return isPrivateOrReservedIpv4(ip);
++  if (v === 6) {
++    if (ip === "::" || ip === "::1") return true;
++    if (ip.startsWith("fc") || ip.startsWith("fd")) return true; // unique local fc00::/7
++    if (ip.startsWith("fe8") || ip.startsWith("fe9") || ip.startsWith("fea") || ip.startsWith("feb")) return true; // link-local fe80::/10
++    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(ip);
++    if (mapped) return isPrivateOrReservedIpv4(mapped[1]);
++    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip);
++    if (mappedHex) {
++      const hi = parseInt(mappedHex[1], 16);
++      const lo = parseInt(mappedHex[2], 16);
++      const v4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
++      return isPrivateOrReservedIpv4(v4);
++    }
++    return false;
++  }
++  return true;
++}
++
++/**
++ * Перевіряє URL зовнішнього джерела імпорту перед виконанням запиту.
++ * Порядок: розбір URL -> відсутність облікових даних -> схема http/https ->
++ * allowlist host:port -> перевірка IP та DNS-розв'язання на приватні/службові діапазони.
++ */
++export async function validateImportUrl(rawUrl) {
++  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
++    return { ok: false, reason: "invalid_url" };
++  }
++  let parsed;
++  try {
++    parsed = new URL(rawUrl);
++  } catch {
++    return { ok: false, reason: "invalid_url" };
++  }
++
++  if (parsed.username || parsed.password) {
++    return { ok: false, reason: "invalid_url" };
++  }
++
++  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
++    return { ok: false, reason: "bad_scheme" };
++  }
++
++  const defaultPort = parsed.protocol === "https:" ? "443" : "80";
++  const effectivePort = parsed.port || defaultPort;
++  const hostKey = `${parsed.hostname.toLowerCase()}:${effectivePort}`;
++
++  // 1. Явний allowlist перевіряється першим (дозволяє локальний стенд 127.0.0.1:4100)
++  if (config.importAllowedHosts.includes(hostKey)) {
++    return { ok: true, url: parsed };
++  }
++
++  // 2. Для решти адрес — заборона локальних, приватних і службових діапазонів
++  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
++  if (hostname === "localhost" || hostname.endsWith(".localhost")) {
++    return { ok: false, reason: "blocked_host" };
++  }
++  if (isIP(hostname)) {
++    if (isPrivateOrReservedIp(hostname)) {
++      return { ok: false, reason: "blocked_host" };
++    }
++    return { ok: true, url: parsed };
++  }
++
++  try {
++    const records = await lookup(hostname, { all: true });
++    if (!records || records.length === 0) {
++      return { ok: false, reason: "blocked_host" };
++    }
++    for (const rec of records) {
++      if (isPrivateOrReservedIp(rec.address)) {
++        return { ok: false, reason: "blocked_host" };
++      }
++    }
++  } catch {
++    return { ok: false, reason: "blocked_host" };
++  }
++
++  return { ok: true, url: parsed };
++}
