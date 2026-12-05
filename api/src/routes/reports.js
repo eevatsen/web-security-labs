@@ -1,15 +1,11 @@
 import { Router } from "express";
 import { requireAuth } from "../auth/requireAuth.js";
 import { rawSqlite } from "../lib/db.js";
-
-// Модуль табличної звітності за станціями.
-// Реляційна таблиця report_queries існує лише на драйвері SQLite і працює
-// через текстовий SQL (на відміну від решти застосунку на документних моделях).
+import { reportSearchSchema } from "../validation/schemas.js";
 
 export const reports = Router();
 reports.use(requireAuth);
 
-// Одноразове створення й наповнення таблиці звітів.
 let ready = false;
 function ensureReports() {
   if (ready || !rawSqlite) return;
@@ -37,8 +33,7 @@ function ensureReports() {
   ready = true;
 }
 
-// GET /api/reports/search?city=... — пошук звітів за містом.
-// Значення city вклеюється в текст SQL-запиту.
+// GET /api/reports/search?city=... — валідація Zod + параметризований SQL без витоку тексту запиту
 reports.get("/search", (req, res) => {
   if (!rawSqlite) {
     return res.status(501).json({
@@ -46,18 +41,22 @@ reports.get("/search", (req, res) => {
       detail: "Модуль звітності працює лише з DB_DRIVER=sqlite",
     });
   }
+
+  const parsed = reportSearchSchema.safeParse({ city: req.query.city });
+  if (!parsed.success) {
+    return res.status(400).json({ error: "invalid_query" });
+  }
+
   ensureReports();
-  const city = req.query.city ?? "Київ";
-  const sql = `SELECT id, station_id, city, title, author
-               FROM report_queries
-               WHERE city = '${city}'
-               ORDER BY id`;
   try {
-    const rows = rawSqlite.prepare(sql).all();
-    res.json({ sql, count: rows.length, rows });
+    const stmt = rawSqlite.prepare(
+      "SELECT id, station_id, city, title, author FROM report_queries WHERE city = ? ORDER BY id",
+    );
+    const rows = stmt.all(parsed.data.city);
+    return res.json({ count: rows.length, rows });
   } catch (e) {
-    // Текст помилки SQLite повертається клієнту разом із запитом.
-    res.status(400).json({ error: "query_failed", sql, detail: String(e.message || e) });
+    console.error("[reports] DB error:", e?.message || e);
+    return res.status(500).json({ error: "query_failed" });
   }
 });
 

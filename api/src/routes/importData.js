@@ -2,6 +2,7 @@ import { Router } from "express";
 import { Measurement, Station } from "../models/index.js";
 import { requireAuth, requireRole, stationScope } from "../auth/requireAuth.js";
 import { validateImportUrl } from "../security/ssrf.js";
+import { importRowSchema } from "../validation/schemas.js";
 
 export const importData = Router();
 importData.use(requireAuth);
@@ -45,19 +46,24 @@ importData.post("/:id/import", requireRole("operator", "admin"), async (req, res
 
     const slice = rows.slice(0, MAX_IMPORT_ROWS);
     let imported = 0;
+    let skipped = 0;
     for (const row of slice) {
-      if (!row || typeof row !== "object") continue;
+      const parsed = importRowSchema.safeParse(row);
+      if (!parsed.success) {
+        skipped++;
+        continue;
+      }
       await Measurement.create({
         stationId: station.stationId,
-        pm25: row.pm25,
-        pm10: row.pm10,
-        no2: row.no2,
-        ts: row.ts ? new Date(row.ts) : new Date(),
+        pm25: parsed.data.pm25,
+        pm10: parsed.data.pm10,
+        no2: parsed.data.no2,
+        ts: new Date(parsed.data.ts),
       });
       imported++;
     }
 
-    return res.json({ ok: true, imported });
+    return res.json({ ok: true, imported, skipped });
   } catch {
     return res.status(502).json({ error: "fetch_failed" });
   }
