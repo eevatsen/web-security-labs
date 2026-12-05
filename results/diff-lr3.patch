@@ -1,0 +1,1055 @@
+diff --git a/api/scripts/check-input.mjs b/api/scripts/check-input.mjs
+new file mode 100644
+index 0000000..9654558
+--- /dev/null
++++ b/api/scripts/check-input.mjs
+@@ -0,0 +1,235 @@
++// Скрипт перевірки захисту від ін'єкцій, XSS, CSRF і виняткових умов (ЛР №3)
++const API_BASE = process.env.API_BASE || "http://localhost:3000";
++const DASH_BASE = process.env.DASH_BASE || "http://localhost:3001";
++const STATION_KEY = process.env.STATION_KEY || "key-EW-011";
++
++for (const u of [API_BASE, DASH_BASE]) {
++  const host = new URL(u).hostname;
++  if (!["localhost", "127.0.0.1", "[::1]"].includes(host)) {
++    console.error(`[check-input] Дозволено лише локальні адреси, отримано: ${host}`);
++    process.exit(1);
++  }
++}
++
++let failures = 0;
++function report(status, label, detail) {
++  if (status === "FAIL") failures++;
++  console.log(`${status} ${label} — ${detail}`);
++}
++
++// 1. Вхід як operator_kyiv (отримання cookie та токена)
++const loginRes = await fetch(`${API_BASE}/auth/login`, {
++  method: "POST",
++  headers: { "content-type": "application/json" },
++  body: JSON.stringify({ username: "operator_kyiv", password: "kyiv123" }),
++});
++const setCookies = typeof loginRes.headers.getSetCookie === "function" ? loginRes.headers.getSetCookie() : [];
++const accessCookie = setCookies.find(c => c.startsWith("accessToken="))?.split(";")[0] || "";
++const bearer = accessCookie.replace(/^accessToken=/, "");
++if (!loginRes.ok || !bearer) {
++  console.error("Не вдалося увійти як operator_kyiv");
++  process.exit(1);
++}
++
++// 2. Перевірка SQL-модуля звітності (параметризація і відсутність поля sql)
++const repOk = await fetch(`${API_BASE}/api/reports/search?city=${encodeURIComponent("Київ")}`, {
++  headers: { authorization: `Bearer ${bearer}` },
++});
++if (repOk.status === 501) {
++  report("SKIP", "SQL /api/reports/search", "Драйвер MongoDB (501)");
++} else {
++  const repOkBody = await repOk.json().catch(() => ({}));
++  report(
++    repOk.status === 200 && repOkBody.count === 2 && !("sql" in repOkBody) ? "PASS" : "FAIL",
++    "SQL легітимний пошук без поля sql",
++    `status=${repOk.status}, count=${repOkBody.count}, hasSql=${"sql" in repOkBody}`,
++  );
++
++  // Спеціальний символ одинарної лапки має трактуватися як літеральний текст, без 400/500 і без поля sql
++  const repQuote = await fetch(`${API_BASE}/api/reports/search?city=${encodeURIComponent("Київ'тест")}`, {
++    headers: { authorization: `Bearer ${bearer}` },
++  });
++  const repQuoteBody = await repQuote.json().catch(() => ({}));
++  report(
++    repQuote.status === 200 && repQuoteBody.count === 0 && !("sql" in repQuoteBody) ? "PASS" : "FAIL",
++    "SQL параметризація (літеральна лапка)",
++    `status=${repQuote.status}, count=${repQuoteBody.count}, hasSql=${"sql" in repQuoteBody}`,
++  );
++
++  // Масив параметрів (?city=a&city=b) має відхилятися схемою Zod із 400 invalid_query
++  const repArr = await fetch(`${API_BASE}/api/reports/search?city=a&city=b`, {
++    headers: { authorization: `Bearer ${bearer}` },
++  });
++  const repArrBody = await repArr.json().catch(() => ({}));
++  report(
++    repArr.status === 400 && repArrBody.error === "invalid_query" ? "PASS" : "FAIL",
++    "SQL відхилення масиву ?city=a&city=b",
++    `status=${repArr.status}, error=${repArrBody.error}`,
++  );
++}
++
++// 3. Перевірка валідації запитів NoSQL (пошук і вхід)
++const sOk = await fetch(`${API_BASE}/api/stations/search?city=${encodeURIComponent("Київ")}`, {
++  headers: { authorization: `Bearer ${bearer}` },
++});
++report(sOk.status === 200 ? "PASS" : "FAIL", "Пошук станцій легітимний рядок", `status=${sOk.status}`);
++
++const sObj = await fetch(`${API_BASE}/api/stations/search?name[$ne]=x`, {
++  headers: { authorization: `Bearer ${bearer}` },
++});
++const sObjBody = await sObj.json().catch(() => ({}));
++report(
++  sObj.status === 400 && sObjBody.error === "invalid_query" ? "PASS" : "FAIL",
++  "Пошук станцій відхилення об'єкта-оператора",
++  `status=${sObj.status}, error=${sObjBody.error}`,
++);
++
++const lObj = await fetch(`${API_BASE}/auth/login`, {
++  method: "POST",
++  headers: { "content-type": "application/json" },
++  body: JSON.stringify({ username: { $ne: "admin" }, password: "x" }),
++});
++const lObjBody = await lObj.json().catch(() => ({}));
++report(
++  lObj.status === 400 && lObjBody.error === "invalid_request" ? "PASS" : "FAIL",
++  "Вхід відхилення нерядкового username",
++  `status=${lObj.status}, error=${lObjBody.error}`,
++);
++
++// 4. Перевірка схеми телеметрії та імпорту
++const tOk = await fetch(`${API_BASE}/api/stations/EW-011/readings`, {
++  method: "POST",
++  headers: { "content-type": "application/json", "x-station-key": STATION_KEY },
++  body: JSON.stringify({ pm25: 21.5, pm10: 34, no2: 18 }),
++});
++report(tOk.status === 202 ? "PASS" : "FAIL", "Телеметрія коректні показники", `status=${tOk.status}`);
++
++const tNeg = await fetch(`${API_BASE}/api/stations/EW-011/readings`, {
++  method: "POST",
++  headers: { "content-type": "application/json", "x-station-key": STATION_KEY },
++  body: JSON.stringify({ pm25: -5, pm10: 99999, no2: -1 }),
++});
++const tNegBody = await tNeg.json().catch(() => ({}));
++report(
++  tNeg.status === 400 && tNegBody.error === "invalid_reading" ? "PASS" : "FAIL",
++  "Телеметрія відхилення позамежних значень",
++  `status=${tNeg.status}, error=${tNegBody.error}`,
++);
++
++const tExtra = await fetch(`${API_BASE}/api/stations/EW-011/readings`, {
++  method: "POST",
++  headers: { "content-type": "application/json", "x-station-key": STATION_KEY },
++  body: JSON.stringify({ pm25: 12, pm10: 20, no2: 10, extra: "x" }),
++});
++const tExtraBody = await tExtra.json().catch(() => ({}));
++report(
++  tExtra.status === 400 && tExtraBody.error === "invalid_reading" ? "PASS" : "FAIL",
++  "Телеметрія відхилення зайвого поля",
++  `status=${tExtra.status}, error=${tExtraBody.error}`,
++);
++
++const impOk = await fetch(`${API_BASE}/api/stations/EW-011/import`, {
++  method: "POST",
++  headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
++  body: JSON.stringify({ sourceUrl: "http://127.0.0.1:4100/readings.json" }),
++});
++const impOkBody = await impOk.json().catch(() => ({}));
++report(
++  impOk.status === 200 && impOkBody.imported === 3 && impOkBody.skipped === 0 ? "PASS" : "FAIL",
++  "Імпорт із валідацією рядків (imported/skipped)",
++  `status=${impOk.status}, body=${JSON.stringify(impOkBody)}`,
++);
++
++// 5. Перевірка захисту від CSRF (Fetch Metadata + HMAC X-CSRF-Token)
++const csrfMissing = await fetch(`${API_BASE}/api/stations/EW-017/note`, {
++  method: "PUT",
++  headers: { "content-type": "application/json", cookie: accessCookie },
++  body: JSON.stringify({ note: "" }),
++});
++const csrfMissingBody = await csrfMissing.json().catch(() => ({}));
++report(
++  csrfMissing.status === 403 && csrfMissingBody.error === "csrf_rejected" ? "PASS" : "FAIL",
++  "CSRF відхилення PUT із cookie без X-CSRF-Token",
++  `status=${csrfMissing.status}, error=${csrfMissingBody.error}`,
++);
++
++const csrfSite = await fetch(`${API_BASE}/auth/logout`, {
++  method: "POST",
++  headers: { cookie: accessCookie, "sec-fetch-site": "same-site" },
++});
++const csrfSiteBody = await csrfSite.json().catch(() => ({}));
++report(
++  csrfSite.status === 403 && csrfSiteBody.error === "csrf_rejected" ? "PASS" : "FAIL",
++  "CSRF відхилення Sec-Fetch-Site: same-site",
++  `status=${csrfSite.status}, error=${csrfSiteBody.error}`,
++);
++
++const csrfGet = await fetch(`${API_BASE}/auth/csrf`, { headers: { cookie: accessCookie } });
++const csrfGetBody = await csrfGet.json().catch(() => ({}));
++const csrfToken = csrfGetBody.csrfToken || "";
++const csrfValid = csrfToken
++  ? await fetch(`${API_BASE}/api/stations/EW-017/note`, {
++      method: "PUT",
++      headers: {
++        "content-type": "application/json",
++        cookie: accessCookie,
++        "x-csrf-token": csrfToken,
++      },
++      body: JSON.stringify({ note: "" }),
++    })
++  : { status: 0 };
++report(
++  csrfGet.status === 200 && csrfValid.status === 200 ? "PASS" : "FAIL",
++  "CSRF легітимне збереження через GET /auth/csrf",
++  `get=${csrfGet.status}, put=${csrfValid.status}`,
++);
++
++// 6. Перевірка виняткових умов (400 bad_request, 415, 400 invalid_note, 404 not_found)
++const badJson = await fetch(`${API_BASE}/auth/login`, {
++  method: "POST",
++  headers: { "content-type": "application/json" },
++  body: "{bad json",
++});
++const badJsonText = await badJson.text();
++let badJsonParsed = null;
++try { badJsonParsed = JSON.parse(badJsonText); } catch {}
++report(
++  badJson.status === 400 && badJsonParsed?.error === "bad_request" && !badJsonText.includes("at ") ? "PASS" : "FAIL",
++  "Зіпсований JSON -> 400 bad_request без stack trace",
++  `status=${badJson.status}, body=${badJsonText.slice(0, 80)}`,
++);
++
++const badCt = await fetch(`${API_BASE}/api/stations/EW-017/note`, {
++  method: "PUT",
++  headers: { "content-type": "text/plain", authorization: `Bearer ${bearer}` },
++  body: "plain text",
++});
++const badCtBody = await badCt.json().catch(() => ({}));
++report(
++  badCt.status === 415 && badCtBody.error === "unsupported_media_type" ? "PASS" : "FAIL",
++  "Непідтримуваний Content-Type text/plain -> 415",
++  `status=${badCt.status}, error=${badCtBody.error}`,
++);
++
++const noNote = await fetch(`${API_BASE}/api/stations/EW-017/note`, {
++  method: "PUT",
++  headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
++  body: JSON.stringify({}),
++});
++const noNoteBody = await noNote.json().catch(() => ({}));
++report(
++  noNote.status === 400 && noNoteBody.error === "invalid_note" ? "PASS" : "FAIL",
++  "PUT /note без поля note -> 400 invalid_note",
++  `status=${noNote.status}, error=${noNoteBody.error}`,
++);
++
++const notFound = await fetch(`${API_BASE}/api/no-such-route`);
++const nfBody = await notFound.json().catch(() => ({}));
++report(
++  notFound.status === 404 && nfBody.error === "not_found" ? "PASS" : "FAIL",
++  "Невідомий маршрут -> JSON 404 not_found",
++  `status=${notFound.status}, body=${JSON.stringify(nfBody)}`,
++);
++
++console.log(`Невідповідностей: ${failures}`);
++process.exit(failures === 0 ? 0 : 1);
+diff --git a/api/semgrep/ecomon-rules.yml b/api/semgrep/ecomon-rules.yml
+new file mode 100644
+index 0000000..e053662
+--- /dev/null
++++ b/api/semgrep/ecomon-rules.yml
+@@ -0,0 +1,24 @@
++rules:
++  - id: ecomon-sql-template-literal
++    languages: [javascript]
++    severity: ERROR
++    message: "SQL-запит формується шаблонним рядком. Використовуйте параметризацію через ?."
++    metadata: { cwe: "CWE-89", owasp: "A05:2025" }
++    pattern-either:
++      - pattern: "$DB.prepare(`...${$X}...`)"
++      - patterns:
++          - pattern: |
++              const $SQL = `...${$X}...`;
++              ...
++              $DB.prepare($SQL)
++
++  - id: ecomon-dangerously-set-html
++    languages: [typescript]
++    severity: WARNING
++    message: "dangerouslySetInnerHTML вимикає автоекранування React. Значення має пройти санітизацію або виводитися як текст."
++    metadata: { cwe: "CWE-79", owasp: "A05:2025" }
++    patterns:
++      - pattern: |
++          <$EL dangerouslySetInnerHTML={{ __html: $X }} />
++      - pattern-not: |
++          <$EL dangerouslySetInnerHTML={{ __html: sanitizeNote(...) }} />
+diff --git a/api/src/app.js b/api/src/app.js
+index 41492f0..f7981a0 100644
+--- a/api/src/app.js
++++ b/api/src/app.js
+@@ -1,25 +1,76 @@
+ import express from "express";
+ import cookieParser from "cookie-parser";
++import { randomUUID } from "node:crypto";
+ import { auth } from "./routes/auth.js";
+ import { stations, adminStations } from "./routes/stations.js";
+ import { ingest } from "./routes/ingest.js";
+ import { importData } from "./routes/importData.js";
+ import { reports } from "./routes/reports.js";
++import { csrfProtection } from "./security/csrf.js";
++
++const BODY_METHODS = new Set(["POST", "PUT", "PATCH"]);
++
++function requireJsonBody(req, res, next) {
++  if (!BODY_METHODS.has(req.method)) return next();
++  const len = Number(req.get("content-length") || 0);
++  const hasBody = len > 0 || Boolean(req.get("transfer-encoding"));
++  if (!hasBody) return next();
++  if (!req.is("application/json")) {
++    return res.status(415).json({ error: "unsupported_media_type" });
++  }
++  return next();
++}
+ 
+ export function createApp() {
+   const app = express();
++
++  // 1. Парсер рядка запиту
+   app.set("query parser", "extended");
+-  app.use(express.json());
++
++  // 2. Перевірка Content-Type до розбору тіла
++  app.use(requireJsonBody);
++
++  // 3. Розбір JSON з обмеженням 16 КБ
++  app.use(express.json({ limit: "16kb" }));
++
++  // 4. Розбір cookie
+   app.use(cookieParser());
+ 
+-  app.get("/health", (req, res) => res.json({ ok: true }));
++  // 5. Глобальний захист від CSRF
++  app.use(csrfProtection);
+ 
++  // 6. Маршрути
++  app.get("/health", (req, res) => res.json({ ok: true }));
+   app.use("/auth", auth);
+-  app.use("/api/stations", ingest);     // POST /:id/readings (станції моніторингу)
+-  app.use("/api/stations", importData); // POST /:id/import (імпорт із зовнішнього джерела)
+-  app.use("/api/stations", stations);   // список, пошук, читання, поріг, примітка
++  app.use("/api/stations", ingest);
++  app.use("/api/stations", importData);
++  app.use("/api/stations", stations);
+   app.use("/api/admin/stations", adminStations);
+-  app.use("/api/reports", reports);     // табличні звіти (SQL-модуль)
++  app.use("/api/reports", reports);
++
++  // 7. Обробник невідомого маршруту (JSON 404)
++  app.use((req, res) => {
++    res.status(404).json({ error: "not_found" });
++  });
++
++  // 8. Глобальний обробник помилок (без витоку stack trace клієнту)
++  app.use((err, req, res, _next) => {
++    const status = err?.status || err?.statusCode || 500;
++    if (status >= 400 && status < 500) {
++      return res.status(status).json({ error: status === 413 ? "payload_too_large" : "bad_request" });
++    }
++    const id = randomUUID();
++    console.error(JSON.stringify({
++      datetime: new Date().toISOString(),
++      level: "ERROR",
++      id,
++      method: req.method,
++      path: req.path,
++      message: String(err?.message || err),
++      stack: String(err?.stack || ""),
++    }));
++    return res.status(500).json({ error: "internal_error", id });
++  });
+ 
+   return app;
+ }
+diff --git a/api/src/routes/auth.js b/api/src/routes/auth.js
+index ca4c7fe..1c2faa1 100644
+--- a/api/src/routes/auth.js
++++ b/api/src/routes/auth.js
+@@ -14,6 +14,8 @@ import {
+ import { createTotpSetup, verifyTotpCode } from "../auth/mfa.js";
+ import { requireAuth } from "../auth/requireAuth.js";
+ import { loginLimiter, mfaLimiter } from "../security/rateLimit.js";
++import { issueCsrfToken } from "../security/csrf.js";
++import { loginSchema } from "../validation/schemas.js";
+ import { config } from "../config.js";
+ 
+ export const auth = Router();
+@@ -56,15 +58,17 @@ async function issueSessionResponse(res, user) {
+   return res.json({ ok: true, role: user.role, username: user.username });
+ }
+ 
+-// POST /auth/login { username, password }
++// POST /auth/login { username, password } — перевірка схеми Zod перед зверненням до БД
+ auth.post("/login", loginLimiter, async (req, res) => {
+-  const { username, password } = req.body || {};
++  const parsed = loginSchema.safeParse(req.body);
++  if (!parsed.success) {
++    return res.status(400).json({ error: "invalid_request" });
++  }
++  const { username, password } = parsed.data;
+   const user = await User.findOne({ username });
+ 
+   const now = new Date();
+   const isLocked = Boolean(user?.lockedUntil && new Date(user.lockedUntil) > now);
+-
+-  // Для заблокованого акаунта виконуємо фіктивну перевірку (user = null) для однакового часу й тіла відповіді
+   const check = await verifyUserPassword(isLocked ? null : user, password);
+ 
+   if (isLocked || !check.valid) {
+@@ -79,7 +83,6 @@ auth.post("/login", loginLimiter, async (req, res) => {
+     return res.status(401).json({ error: "invalid_credentials" });
+   }
+ 
+-  // Скидання лічильника невдач і прозора міграція / перехешування пароля
+   const updates = { failedLogins: 0, lockedUntil: null };
+   if (check.needsMigration || check.needsRehash) {
+     updates.passwordHash = await hashPassword(password);
+@@ -87,7 +90,6 @@ auth.post("/login", loginLimiter, async (req, res) => {
+   }
+   await User.updateMany({ username: user.username }, { $set: updates });
+ 
+-  // Якщо ввімкнено TOTP MFA — видаємо лише проміжний короткоживучий токен без cookie сесії
+   if (user.mfaEnabled) {
+     const mfaToken = issueMfaToken(user);
+     return res.json({ mfaRequired: true, mfaToken });
+@@ -96,6 +98,12 @@ auth.post("/login", loginLimiter, async (req, res) => {
+   return issueSessionResponse(res, user);
+ });
+ 
++// GET /auth/csrf — видача HMAC-токена CSRF без кешування
++auth.get("/csrf", requireAuth, (req, res) => {
++  res.set("Cache-Control", "no-store");
++  res.json({ csrfToken: issueCsrfToken(req.user.sub) });
++});
++
+ // POST /auth/refresh
+ auth.post("/refresh", async (req, res) => {
+   const raw = req.cookies?.refreshToken;
+@@ -131,7 +139,7 @@ auth.post("/logout", async (req, res) => {
+   return res.json({ ok: true });
+ });
+ 
+-// POST /auth/mfa/setup — генерація секрету TOTP та шифрування AES-256-GCM
++// POST /auth/mfa/setup
+ auth.post("/mfa/setup", requireAuth, async (req, res) => {
+   const user = await User.findOne({ username: req.user.username });
+   if (!user) return res.status(401).json({ error: "unauthorized" });
+@@ -145,7 +153,7 @@ auth.post("/mfa/setup", requireAuth, async (req, res) => {
+   return res.json({ otpauthUri });
+ });
+ 
+-// POST /auth/mfa/enable { code } — активація MFA після першого правильного коду
++// POST /auth/mfa/enable
+ auth.post("/mfa/enable", requireAuth, mfaLimiter, async (req, res) => {
+   const user = await User.findOne({ username: req.user.username });
+   if (!user || !user.totpSecret) return res.status(400).json({ error: "mfa_not_initialized" });
+@@ -161,7 +169,7 @@ auth.post("/mfa/enable", requireAuth, mfaLimiter, async (req, res) => {
+   return res.json({ ok: true, mfaEnabled: true });
+ });
+ 
+-// POST /auth/mfa/verify { mfaToken, code } — завершення входу другим фактором із захистом від повтору
++// POST /auth/mfa/verify
+ auth.post("/mfa/verify", mfaLimiter, async (req, res) => {
+   const { mfaToken, code } = req.body || {};
+   const payload = verifyMfaToken(mfaToken);
+@@ -185,7 +193,7 @@ auth.post("/mfa/verify", mfaLimiter, async (req, res) => {
+   return issueSessionResponse(res, user);
+ });
+ 
+-// GET /auth/me — без персональних даних
++// GET /auth/me
+ auth.get("/me", requireAuth, (req, res) => {
+   res.json({
+     user: {
+diff --git a/api/src/routes/importData.js b/api/src/routes/importData.js
+index 2cdff9c..372ccab 100644
+--- a/api/src/routes/importData.js
++++ b/api/src/routes/importData.js
+@@ -2,6 +2,7 @@ import { Router } from "express";
+ import { Measurement, Station } from "../models/index.js";
+ import { requireAuth, requireRole, stationScope } from "../auth/requireAuth.js";
+ import { validateImportUrl } from "../security/ssrf.js";
++import { importRowSchema } from "../validation/schemas.js";
+ 
+ export const importData = Router();
+ importData.use(requireAuth);
+@@ -45,19 +46,24 @@ importData.post("/:id/import", requireRole("operator", "admin"), async (req, res
+ 
+     const slice = rows.slice(0, MAX_IMPORT_ROWS);
+     let imported = 0;
++    let skipped = 0;
+     for (const row of slice) {
+-      if (!row || typeof row !== "object") continue;
++      const parsed = importRowSchema.safeParse(row);
++      if (!parsed.success) {
++        skipped++;
++        continue;
++      }
+       await Measurement.create({
+         stationId: station.stationId,
+-        pm25: row.pm25,
+-        pm10: row.pm10,
+-        no2: row.no2,
+-        ts: row.ts ? new Date(row.ts) : new Date(),
++        pm25: parsed.data.pm25,
++        pm10: parsed.data.pm10,
++        no2: parsed.data.no2,
++        ts: new Date(parsed.data.ts),
+       });
+       imported++;
+     }
+ 
+-    return res.json({ ok: true, imported });
++    return res.json({ ok: true, imported, skipped });
+   } catch {
+     return res.status(502).json({ error: "fetch_failed" });
+   }
+diff --git a/api/src/routes/ingest.js b/api/src/routes/ingest.js
+index c35a1db..7c8b215 100644
+--- a/api/src/routes/ingest.js
++++ b/api/src/routes/ingest.js
+@@ -3,6 +3,7 @@ import { timingSafeEqual } from "node:crypto";
+ import { Station, Measurement } from "../models/index.js";
+ import { sha256 } from "../lib/hash.js";
+ import { telemetryLimiter } from "../security/rateLimit.js";
++import { readingSchema } from "../validation/schemas.js";
+ 
+ export const ingest = Router();
+ 
+@@ -17,19 +18,23 @@ function safeHashEqual(storedHex, candidateHex) {
+   return typeof storedHex === "string" && storedHex.length === 64 && eq;
+ }
+ 
+-// POST /api/stations/:id/readings — обмежувач стоїть перед перевіркою ключа станції
+-ingest.post("/:id/readings", telemetryLimiter, express.json(), async (req, res) => {
++// POST /api/stations/:id/readings — лімітер -> автентифікація станції -> сувора перевірка схеми
++ingest.post("/:id/readings", telemetryLimiter, express.json({ limit: "16kb" }), async (req, res) => {
+   const key = req.get("x-station-key");
+   const station = await Station.findOne({ stationId: req.params.id });
+   const candidateHash = sha256(typeof key === "string" ? key : "");
+   const valid = safeHashEqual(station?.secretHash, candidateHash);
+ 
+-  // Неіснуюча станція та неправильний ключ повертають однакове 401
+   if (!station || !valid) {
+     return res.status(401).json({ error: "invalid_station_key" });
+   }
+ 
+-  const { pm25, pm10, no2 } = req.body || {};
++  const parsed = readingSchema.safeParse(req.body);
++  if (!parsed.success) {
++    return res.status(400).json({ error: "invalid_reading" });
++  }
++
++  const { pm25, pm10, no2 } = parsed.data;
+   await Measurement.create({ stationId: station.stationId, pm25, pm10, no2, ts: new Date() });
+   res.status(202).json({ accepted: true });
+ });
+diff --git a/api/src/routes/reports.js b/api/src/routes/reports.js
+index 172f0a9..7d409f5 100644
+--- a/api/src/routes/reports.js
++++ b/api/src/routes/reports.js
+@@ -1,15 +1,11 @@
+ import { Router } from "express";
+ import { requireAuth } from "../auth/requireAuth.js";
+ import { rawSqlite } from "../lib/db.js";
+-
+-// Модуль табличної звітності за станціями.
+-// Реляційна таблиця report_queries існує лише на драйвері SQLite і працює
+-// через текстовий SQL (на відміну від решти застосунку на документних моделях).
++import { reportSearchSchema } from "../validation/schemas.js";
+ 
+ export const reports = Router();
+ reports.use(requireAuth);
+ 
+-// Одноразове створення й наповнення таблиці звітів.
+ let ready = false;
+ function ensureReports() {
+   if (ready || !rawSqlite) return;
+@@ -37,8 +33,7 @@ function ensureReports() {
+   ready = true;
+ }
+ 
+-// GET /api/reports/search?city=... — пошук звітів за містом.
+-// Значення city вклеюється в текст SQL-запиту.
++// GET /api/reports/search?city=... — валідація Zod + параметризований SQL без витоку тексту запиту
+ reports.get("/search", (req, res) => {
+   if (!rawSqlite) {
+     return res.status(501).json({
+@@ -46,18 +41,22 @@ reports.get("/search", (req, res) => {
+       detail: "Модуль звітності працює лише з DB_DRIVER=sqlite",
+     });
+   }
++
++  const parsed = reportSearchSchema.safeParse({ city: req.query.city });
++  if (!parsed.success) {
++    return res.status(400).json({ error: "invalid_query" });
++  }
++
+   ensureReports();
+-  const city = req.query.city ?? "Київ";
+-  const sql = `SELECT id, station_id, city, title, author
+-               FROM report_queries
+-               WHERE city = '${city}'
+-               ORDER BY id`;
+   try {
+-    const rows = rawSqlite.prepare(sql).all();
+-    res.json({ sql, count: rows.length, rows });
++    const stmt = rawSqlite.prepare(
++      "SELECT id, station_id, city, title, author FROM report_queries WHERE city = ? ORDER BY id",
++    );
++    const rows = stmt.all(parsed.data.city);
++    return res.json({ count: rows.length, rows });
+   } catch (e) {
+-    // Текст помилки SQLite повертається клієнту разом із запитом.
+-    res.status(400).json({ error: "query_failed", sql, detail: String(e.message || e) });
++    console.error("[reports] DB error:", e?.message || e);
++    return res.status(500).json({ error: "query_failed" });
+   }
+ });
+ 
+diff --git a/api/src/routes/stations.js b/api/src/routes/stations.js
+index 0315e48..4be4791 100644
+--- a/api/src/routes/stations.js
++++ b/api/src/routes/stations.js
+@@ -6,6 +6,7 @@ import {
+   stationScope,
+   projectStation,
+ } from "../auth/requireAuth.js";
++import { stationSearchSchema, noteSchema } from "../validation/schemas.js";
+ 
+ export const stations = Router();
+ 
+@@ -19,17 +20,25 @@ stations.get("/", async (req, res) => {
+   res.json({ stations: all.map(projectStation) });
+ });
+ 
+-// GET /api/stations/search?city=...&name=... — пошук станцій (scope накладається останнім)
++// GET /api/stations/search?city=...&name=... — Zod-валідація параметрів + scope останнім
+ stations.get("/search", async (req, res) => {
++  const parsed = stationSearchSchema.safeParse({
++    city: req.query.city,
++    name: req.query.name,
++  });
++  if (!parsed.success) {
++    return res.status(400).json({ error: "invalid_query" });
++  }
++
+   const filter = {};
+-  if (req.query.city) filter.city = req.query.city;
+-  if (req.query.name) filter.name = req.query.name;
++  if (parsed.data.city) filter.city = parsed.data.city;
++  if (parsed.data.name) filter.name = parsed.data.name;
+   const scopedFilter = { ...filter, ...stationScope(req.user) };
+   const found = await Station.find(scopedFilter);
+-  res.json({ query: req.query, stations: found.map(projectStation) });
++  res.json({ query: parsed.data, stations: found.map(projectStation) });
+ });
+ 
+-// GET /api/stations/:id — одна станція (чужа та неіснуюча дають однаковий 404)
++// GET /api/stations/:id — одна станція
+ stations.get("/:id", async (req, res) => {
+   const station = await Station.findOne({
+     stationId: req.params.id,
+@@ -39,7 +48,7 @@ stations.get("/:id", async (req, res) => {
+   res.json({ station: projectStation(station) });
+ });
+ 
+-// GET /api/stations/:id/measurements — спершу перевірка доступу до станції
++// GET /api/stations/:id/measurements
+ stations.get("/:id/measurements", async (req, res) => {
+   const station = await Station.findOne({
+     stationId: req.params.id,
+@@ -50,7 +59,7 @@ stations.get("/:id/measurements", async (req, res) => {
+   res.json({ stationId: station.stationId, measurements: data });
+ });
+ 
+-// PATCH /api/stations/:id/threshold — лише admin; ціле число PM2.5 у межах 1..500 мкг/м3
++// PATCH /api/stations/:id/threshold — лише admin; ціле число 1..500
+ stations.patch("/:id/threshold", requireRole("admin"), async (req, res) => {
+   const val = req.body?.pm25AlertThreshold;
+   if (typeof val !== "number" || !Number.isInteger(val) || val < 1 || val > 500) {
+@@ -64,18 +73,20 @@ stations.patch("/:id/threshold", requireRole("admin"), async (req, res) => {
+   res.json({ ok: true, matched: r.matchedCount });
+ });
+ 
+-// PUT /api/stations/:id/note — admin (будь-яка) або operator (лише своя); viewer -> 403
++// PUT /api/stations/:id/note — обов'язкове поле note (рядок до 1000 символів)
+ stations.put("/:id/note", requireRole("operator", "admin"), async (req, res) => {
+-  const note = String(req.body?.note ?? "");
++  const parsed = noteSchema.safeParse(req.body);
++  if (!parsed.success) {
++    return res.status(400).json({ error: "invalid_note" });
++  }
+   const r = await Station.updateMany(
+     { stationId: req.params.id, ...stationScope(req.user) },
+-    { $set: { note, noteUpdatedBy: req.user.sub } },
++    { $set: { note: parsed.data.note, noteUpdatedBy: req.user.sub } },
+   );
+   if (!r.matchedCount) return res.status(404).json({ error: "not_found" });
+   res.json({ ok: true });
+ });
+ 
+-// Адміністративні маршрути
+ export const adminStations = Router();
+ adminStations.use(requireAuth);
+ adminStations.use(requireRole("admin"));
+diff --git a/api/src/security/csrf.js b/api/src/security/csrf.js
+new file mode 100644
+index 0000000..c49195a
+--- /dev/null
++++ b/api/src/security/csrf.js
+@@ -0,0 +1,70 @@
++import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
++import { verifyAccessToken } from "../auth/tokens.js";
++
++function loadCsrfSecret() {
++  const s = process.env.CSRF_SECRET;
++  if (!s || s.length < 32) {
++    console.error("[csrf] FATAL: CSRF_SECRET не задано або коротше за 32 символи");
++    process.exit(1);
++  }
++  return s;
++}
++
++const CSRF_SECRET = loadCsrfSecret();
++const CSRF_TTL_SEC = 2 * 60 * 60; // 2 години
++
++function sign(payload) {
++  return createHmac("sha256", CSRF_SECRET).update(payload).digest("base64url");
++}
++
++// Формат токена: <expUnix>.<nonce>.<hmac> (прив'язано до sub через HMAC)
++export function issueCsrfToken(sub) {
++  const exp = Math.floor(Date.now() / 1000) + CSRF_TTL_SEC;
++  const nonce = randomBytes(16).toString("base64url");
++  const sig = sign(`${sub}.${exp}.${nonce}`);
++  return `${exp}.${nonce}.${sig}`;
++}
++
++export function verifyCsrfToken(token, sub) {
++  if (typeof token !== "string" || typeof sub !== "string" || !sub) return false;
++  const parts = token.split(".");
++  if (parts.length !== 3) return false;
++  const [expStr, nonce, sig] = parts;
++  const exp = Number(expStr);
++  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
++  if (!nonce || !sig) return false;
++
++  const expected = sign(`${sub}.${expStr}.${nonce}`);
++  const b1 = Buffer.from(sig, "utf8");
++  const b2 = Buffer.from(expected, "utf8");
++  if (b1.length !== b2.length) return false;
++  return timingSafeEqual(b1, b2);
++}
++
++const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
++const CSRF_EXEMPT_PATHS = new Set(["/auth/login", "/auth/refresh", "/auth/mfa/verify"]);
++
++// Глобальний захист від CSRF: Fetch Metadata + перевірка HMAC-токена для запитів із cookie accessToken
++export function csrfProtection(req, res, next) {
++  if (SAFE_METHODS.has(req.method)) return next();
++
++  const fetchSite = (req.get("sec-fetch-site") || "").toLowerCase();
++  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
++    return res.status(403).json({ error: "csrf_rejected" });
++  }
++
++  // Якщо клієнт надсилає cookie accessToken і маршрут не в списку винятків — вимагаємо X-CSRF-Token
++  const accessCookie = req.cookies?.accessToken;
++  if (accessCookie && !CSRF_EXEMPT_PATHS.has(req.path)) {
++    const payload = verifyAccessToken(accessCookie);
++    if (!payload || !payload.sub) {
++      return res.status(403).json({ error: "csrf_rejected" });
++    }
++    const csrfHeader = req.get("x-csrf-token") || "";
++    if (!verifyCsrfToken(csrfHeader, String(payload.sub))) {
++      return res.status(403).json({ error: "csrf_rejected" });
++    }
++  }
++
++  return next();
++}
+diff --git a/api/src/validation/schemas.js b/api/src/validation/schemas.js
+new file mode 100644
+index 0000000..c8b26f1
+--- /dev/null
++++ b/api/src/validation/schemas.js
+@@ -0,0 +1,38 @@
++import { z } from "zod";
++
++// 1. Пошук табличних звітів за містом (GET /api/reports/search)
++export const reportSearchSchema = z.object({
++  city: z.string().trim().min(1).max(64).default("Київ"),
++});
++
++// 2. Пошук станцій (GET /api/stations/search) — лише рядки, невідомі поля ігноруються
++export const stationSearchSchema = z.object({
++  city: z.string().trim().min(1).max(64).optional(),
++  name: z.string().trim().min(1).max(100).optional(),
++});
++
++// 3. Тіло входу (POST /auth/login) — забороняє об'єкти-оператори ($ne, $gt тощо)
++export const loginSchema = z.object({
++  username: z.string().min(1).max(64),
++  password: z.string().min(1).max(256),
++});
++
++// 4. Показники телеметрії станції (фізично можливі межі датчиків якості повітря, мкг/м3):
++//    PM2.5: 0..1000, PM10: 0..2000, NO2: 0..1000; зайві поля заборонені (.strict())
++export const readingSchema = z
++  .object({
++    pm25: z.number().finite().min(0).max(1000),
++    pm10: z.number().finite().min(0).max(2000),
++    no2: z.number().finite().min(0).max(1000),
++  })
++  .strict();
++
++// 5. Рядок імпорту зовнішніх екоданих — та сама схема показників + час ISO 8601
++export const importRowSchema = readingSchema.extend({
++  ts: z.string().datetime({ offset: true }),
++});
++
++// 6. Примітка оператора (PUT /api/stations/:id/note) — обов'язкове поле note (до 1000 символів)
++export const noteSchema = z.object({
++  note: z.string().max(1000),
++});
+diff --git a/dashboard/app/api/csrf/route.ts b/dashboard/app/api/csrf/route.ts
+new file mode 100644
+index 0000000..bb2ebe7
+--- /dev/null
++++ b/dashboard/app/api/csrf/route.ts
+@@ -0,0 +1,18 @@
++import { cookies } from "next/headers";
++import { API_BASE } from "../../../lib/api";
++
++// Проксі видачі CSRF-токена з API (без кешування)
++export async function GET() {
++  const token = (await cookies()).get("accessToken")?.value || "";
++  const upstream = await fetch(`${API_BASE}/auth/csrf`, {
++    headers: { cookie: `accessToken=${token}` },
++    cache: "no-store",
++  });
++  return new Response(await upstream.text(), {
++    status: upstream.status,
++    headers: {
++      "content-type": "application/json",
++      "cache-control": "no-store",
++    },
++  });
++}
+diff --git a/dashboard/app/api/login/route.ts b/dashboard/app/api/login/route.ts
+index 2b38e02..fa717d5 100644
+--- a/dashboard/app/api/login/route.ts
++++ b/dashboard/app/api/login/route.ts
+@@ -1,8 +1,9 @@
+ import { API_BASE } from "../../../lib/api";
++import { isSameOriginRequest, csrfRejectedResponse } from "../../../lib/csrf";
+ 
+-// Проксі входу: приймає логін/пароль, звертається до API, переносить cookie
+-// з відповіді API у відповідь браузеру.
+ export async function POST(req: Request) {
++  if (!isSameOriginRequest(req)) return csrfRejectedResponse();
++
+   const body = await req.text();
+   const upstream = await fetch(`${API_BASE}/auth/login`, {
+     method: "POST",
+@@ -13,7 +14,6 @@ export async function POST(req: Request) {
+     status: upstream.status,
+     headers: { "content-type": "application/json" },
+   });
+-  // Кожну cookie переносимо окремим заголовком (access і refresh).
+   for (const c of upstream.headers.getSetCookie()) res.headers.append("set-cookie", c);
+   return res;
+ }
+diff --git a/dashboard/app/api/stations/[id]/import/route.ts b/dashboard/app/api/stations/[id]/import/route.ts
+index 806829b..f044e50 100644
+--- a/dashboard/app/api/stations/[id]/import/route.ts
++++ b/dashboard/app/api/stations/[id]/import/route.ts
+@@ -1,14 +1,21 @@
+ import { cookies } from "next/headers";
+ import { API_BASE } from "../../../../../lib/api";
++import { isSameOriginRequest, csrfRejectedResponse } from "../../../../../lib/csrf";
+ 
+-// Проксі імпорту: переносить сесійну cookie до API.
+ export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }) {
++  if (!isSameOriginRequest(req)) return csrfRejectedResponse();
++
+   const { id } = await params;
+   const token = (await cookies()).get("accessToken")?.value || "";
++  const csrf = req.headers.get("x-csrf-token") || "";
+   const body = await req.text();
+-  const upstream = await fetch(`${API_BASE}/api/stations/${id}/import`, {
++  const upstream = await fetch(`${API_BASE}/api/stations/${encodeURIComponent(id)}/import`, {
+     method: "POST",
+-    headers: { "content-type": "application/json", cookie: `accessToken=${token}` },
++    headers: {
++      "content-type": "application/json",
++      cookie: `accessToken=${token}`,
++      "x-csrf-token": csrf,
++    },
+     body,
+   });
+   return new Response(await upstream.text(), {
+diff --git a/dashboard/app/api/stations/[id]/note/route.ts b/dashboard/app/api/stations/[id]/note/route.ts
+index 6c9d5e7..7094e75 100644
+--- a/dashboard/app/api/stations/[id]/note/route.ts
++++ b/dashboard/app/api/stations/[id]/note/route.ts
+@@ -1,15 +1,21 @@
+ import { cookies } from "next/headers";
+ import { API_BASE } from "../../../../../lib/api";
++import { isSameOriginRequest, csrfRejectedResponse } from "../../../../../lib/csrf";
+ 
+-// Проксі збереження примітки: переносить сесійну cookie до API.
+-// Реальну перевірку доступу робить API.
+ export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }) {
++  if (!isSameOriginRequest(req)) return csrfRejectedResponse();
++
+   const { id } = await params;
+   const token = (await cookies()).get("accessToken")?.value || "";
++  const csrf = req.headers.get("x-csrf-token") || "";
+   const body = await req.text();
+-  const upstream = await fetch(`${API_BASE}/api/stations/${id}/note`, {
++  const upstream = await fetch(`${API_BASE}/api/stations/${encodeURIComponent(id)}/note`, {
+     method: "PUT",
+-    headers: { "content-type": "application/json", cookie: `accessToken=${token}` },
++    headers: {
++      "content-type": "application/json",
++      cookie: `accessToken=${token}`,
++      "x-csrf-token": csrf,
++    },
+     body,
+   });
+   return new Response(await upstream.text(), {
+diff --git a/dashboard/app/stations/SearchForm.tsx b/dashboard/app/stations/SearchForm.tsx
+index 4043a00..5975ac7 100644
+--- a/dashboard/app/stations/SearchForm.tsx
++++ b/dashboard/app/stations/SearchForm.tsx
+@@ -1,8 +1,7 @@
+ "use client";
+ import { useState } from "react";
+ 
+-// Пошук станцій за назвою. Значення пошуку відображається на сторінці так,
+-// як його повернув сервер у полі query.
++// Пошук станцій за назвою. Значення запиту виводиться звичайним текстом JSX (автоекранування React).
+ export default function SearchForm() {
+   const [q, setQ] = useState("");
+   const [result, setResult] = useState<any>(null);
+@@ -21,7 +20,7 @@ export default function SearchForm() {
+       </div>
+       {result && (
+         <p style={{ marginTop: 8, color: "#5a6b63" }}>
+-          Знайдено за запитом «<span dangerouslySetInnerHTML={{ __html: String(result.query?.name ?? "") }} />»:
++          Знайдено за запитом «<span>{String(result.query?.name ?? "")}</span>»:
+           {" "}{result.stations?.length ?? 0}
+         </p>
+       )}
+diff --git a/dashboard/app/stations/StationNote.tsx b/dashboard/app/stations/StationNote.tsx
+index 61c9ee4..a14c88c 100644
+--- a/dashboard/app/stations/StationNote.tsx
++++ b/dashboard/app/stations/StationNote.tsx
+@@ -1,16 +1,25 @@
+ "use client";
+ import { useState } from "react";
+ 
+-// Форма збереження примітки оператора. Запит змінює стан на сервері (PUT).
++// Форма збереження примітки оператора з отриманням HMAC CSRF-токена перед надсиланням
+ export default function StationNote({ stationId }: { stationId: string }) {
+   const [note, setNote] = useState("");
+   const [status, setStatus] = useState("");
+ 
+   async function save() {
+     setStatus("Збереження…");
+-    const r = await fetch(`/api/stations/${stationId}/note`, {
++    const csrfRes = await fetch("/api/csrf", { cache: "no-store" });
++    if (!csrfRes.ok) {
++      setStatus("Не вдалося отримати CSRF-токен.");
++      return;
++    }
++    const { csrfToken } = await csrfRes.json();
++    const r = await fetch(`/api/stations/${encodeURIComponent(stationId)}/note`, {
+       method: "POST",
+-      headers: { "content-type": "application/json" },
++      headers: {
++        "content-type": "application/json",
++        "x-csrf-token": csrfToken,
++      },
+       body: JSON.stringify({ note }),
+     });
+     setStatus(r.ok ? "Збережено. Оновіть сторінку." : "Помилка збереження.");
+diff --git a/dashboard/app/stations/page.tsx b/dashboard/app/stations/page.tsx
+index ef60115..fecdf96 100644
+--- a/dashboard/app/stations/page.tsx
++++ b/dashboard/app/stations/page.tsx
+@@ -1,6 +1,7 @@
+ import { cookies } from "next/headers";
+ import { redirect } from "next/navigation";
+ import { API_BASE } from "../../lib/api";
++import { sanitizeNote } from "../../lib/sanitize";
+ import StationNote from "./StationNote";
+ import SearchForm from "./SearchForm";
+ 
+@@ -45,10 +46,16 @@ export default async function StationsPage() {
+ 
+             <div style={{ marginTop: 8 }}>
+               <div style={{ fontSize: 13, color: "#5a6b63", marginBottom: 4 }}>Примітка оператора:</div>
+-              <div
+-                style={{ padding: "8px 10px", background: "#f2f6f4", borderRadius: 6, minHeight: 20 }}
+-                dangerouslySetInnerHTML={{ __html: s.note || "<span style='color:#9aa'>немає</span>" }}
+-              />
++              {s.note ? (
++                <div
++                  style={{ padding: "8px 10px", background: "#f2f6f4", borderRadius: 6, minHeight: 20 }}
++                  dangerouslySetInnerHTML={{ __html: sanitizeNote(s.note) }}
++                />
++              ) : (
++                <div style={{ padding: "8px 10px", background: "#f2f6f4", borderRadius: 6, minHeight: 20 }}>
++                  <span style={{ color: "#9aa" }}>немає</span>
++                </div>
++              )}
+             </div>
+ 
+             <StationNote stationId={s.stationId} />
+diff --git a/dashboard/lib/csrf.ts b/dashboard/lib/csrf.ts
+new file mode 100644
+index 0000000..4d5effa
+--- /dev/null
++++ b/dashboard/lib/csrf.ts
+@@ -0,0 +1,24 @@
++// Перевірка походження запиту для Route Handlers дашборда (Fetch Metadata + fallback Origin, fail-closed)
++export function isSameOriginRequest(req: Request): boolean {
++  const fetchSite = (req.headers.get("sec-fetch-site") || "").toLowerCase();
++  if (fetchSite) {
++    return fetchSite === "same-origin";
++  }
++  const origin = req.headers.get("origin");
++  if (!origin) {
++    return false;
++  }
++  try {
++    const reqOrigin = new URL(req.url).origin;
++    return origin === reqOrigin;
++  } catch {
++    return false;
++  }
++}
++
++export function csrfRejectedResponse(): Response {
++  return new Response(JSON.stringify({ error: "csrf_rejected" }), {
++    status: 403,
++    headers: { "content-type": "application/json" },
++  });
++}
+diff --git a/dashboard/lib/sanitize.ts b/dashboard/lib/sanitize.ts
+new file mode 100644
+index 0000000..84d6be0
+--- /dev/null
++++ b/dashboard/lib/sanitize.ts
+@@ -0,0 +1,13 @@
++import DOMPurify from "isomorphic-dompurify";
++
++// Санітизація примітки оператора: дозволено лише базові теги форматування без атрибутів (fail-closed)
++export function sanitizeNote(html: string): string {
++  try {
++    return DOMPurify.sanitize(String(html ?? ""), {
++      ALLOWED_TAGS: ["b", "i", "em", "strong", "br"],
++      ALLOWED_ATTR: [],
++    });
++  } catch {
++    return "";
++  }
++}
