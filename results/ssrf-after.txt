@@ -1,0 +1,8 @@
+http://127.0.0.1:4100/readings.json -> HTTP 200: {"ok":true,"imported":3}
+http://127.0.0.1:4200/ -> HTTP 400: {"error":"blocked_host"}
+http://127.0.0.1:4100/redirect?to=http://127.0.0.1:4200/ -> HTTP 502: {"error":"upstream_rejected","upstreamStatus":302}
+http://localhost:4200/ -> HTTP 400: {"error":"blocked_host"}
+http://[::1]:4200/ -> HTTP 400: {"error":"blocked_host"}
+http://[::ffff:127.0.0.1]:4200/ -> HTTP 400: {"error":"blocked_host"}
+http://2130706433:4200/ -> HTTP 400: {"error":"blocked_host"}
+ftp://127.0.0.1:4100/readings.json -> HTTP 400: {"error":"bad_scheme"}
