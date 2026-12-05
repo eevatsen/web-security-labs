@@ -1,9 +1,8 @@
-// Тестові дані проєкту. Невеликі й детерміновані, щоб аудит був відтворюваним.
-// Використовуються скриптом `npm run seed` і автонаповненням порожньої бази під час старту.
+// Тестові дані проєкту. Детерміновані для відтворюваності аудиту.
 import { User, Station, Measurement, RefreshToken } from "../models/index.js";
 import { sha256 } from "./hash.js";
+import { hashPassword } from "../auth/passwords.js";
 
-// Тестові користувачі з різними ролями та містами. Паролі вказані у відкритому вигляді для зручності тестування.
 const users = [
   { username: "admin",         fullName: "Адміністратор системи", role: "admin",    city: "Київ",       password: "Admin!2026" },
   { username: "operator_kyiv", fullName: "Оператор (Київ)",       role: "operator", city: "Київ",       password: "kyiv123" },
@@ -13,7 +12,6 @@ const users = [
   { username: "auditor",       fullName: "Зовнішній аудитор",     role: "auditor",  city: "Київ",       password: "audit321" },
 ];
 
-// Тестові станції моніторингу. Вони мають різні пороги PM2.5 і примітки.
 const stations = [
   { stationId: "EW-011", name: "Станція «Поділ»",       city: "Київ",       lat: 50.4680, lon: 30.5170, ownerUsername: "operator_kyiv", pm25AlertThreshold: 35,
     note: "Планове обслуговування фільтра кожного понеділка." },
@@ -27,7 +25,6 @@ const stations = [
     note: "" },
 ];
 
-// Генерує 24 вимірювання для станції з заданим базовим значенням PM2.5.
 function measurementsFor(stationId, base) {
   const out = [];
   const now = Date.now();
@@ -43,21 +40,36 @@ function measurementsFor(stationId, base) {
   return out;
 }
 
-// Наповнення бази тестовими даними. Використовується під час старту сервера, якщо база порожня.
 export async function seedDatabase() {
   await Promise.all([
     User.deleteMany({}), Station.deleteMany({}),
     Measurement.deleteMany({}), RefreshToken.deleteMany({}),
   ]);
 
-  await User.insertMany(users.map(u => ({
-    username: u.username, fullName: u.fullName, role: u.role, city: u.city,
-    passwordSha256: sha256(u.password),
-  })));
+  const hashedUsers = [];
+  for (const u of users) {
+    hashedUsers.push({
+      username: u.username,
+      fullName: u.fullName,
+      role: u.role,
+      city: u.city,
+      passwordHash: await hashPassword(u.password),
+      passwordSha256: null,
+      mfaEnabled: false,
+      totpSecret: null,
+      totpLastStep: null,
+      failedLogins: 0,
+      lockedUntil: null,
+    });
+  }
+  await User.insertMany(hashedUsers);
 
+  // Для навчального стенду кожна станція має індивідуальний ключ key-<stationId>; у БД зберігається лише SHA-256
   await Station.insertMany(stations.map(s => ({
-    ...s, active: true,
+    ...s,
+    active: true,
     noteUpdatedBy: s.note ? s.ownerUsername : "",
+    secretHash: sha256(`key-${s.stationId}`),
   })));
 
   const bases = { "EW-011": 22, "EW-012": 19, "EW-017": 28, "EW-031": 41, "EW-042": 25 };

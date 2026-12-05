@@ -9,7 +9,6 @@ import {
 
 export const stations = Router();
 
-// Усі маршрути станцій доступні лише автентифікованим користувачам із відомих ролей
 stations.use(requireAuth);
 stations.use(requireRole("admin", "operator", "viewer"));
 
@@ -51,21 +50,25 @@ stations.get("/:id/measurements", async (req, res) => {
   res.json({ stationId: station.stationId, measurements: data });
 });
 
-// PATCH /api/stations/:id/threshold — BFLA виправляється в завданні 6
-stations.patch("/:id/threshold", async (req, res) => {
-  const { pm25AlertThreshold } = req.body || {};
+// PATCH /api/stations/:id/threshold — лише admin; ціле число PM2.5 у межах 1..500 мкг/м3
+stations.patch("/:id/threshold", requireRole("admin"), async (req, res) => {
+  const val = req.body?.pm25AlertThreshold;
+  if (typeof val !== "number" || !Number.isInteger(val) || val < 1 || val > 500) {
+    return res.status(400).json({ error: "invalid_threshold" });
+  }
   const r = await Station.updateMany(
     { stationId: req.params.id },
-    { $set: { pm25AlertThreshold: Number(pm25AlertThreshold) } },
+    { $set: { pm25AlertThreshold: val } },
   );
+  if (!r.matchedCount) return res.status(404).json({ error: "not_found" });
   res.json({ ok: true, matched: r.matchedCount });
 });
 
-// PUT /api/stations/:id/note — BFLA виправляється в завданні 6
-stations.put("/:id/note", async (req, res) => {
+// PUT /api/stations/:id/note — admin (будь-яка) або operator (лише своя); viewer -> 403
+stations.put("/:id/note", requireRole("operator", "admin"), async (req, res) => {
   const note = String(req.body?.note ?? "");
   const r = await Station.updateMany(
-    { stationId: req.params.id },
+    { stationId: req.params.id, ...stationScope(req.user) },
     { $set: { note, noteUpdatedBy: req.user.sub } },
   );
   if (!r.matchedCount) return res.status(404).json({ error: "not_found" });
@@ -77,7 +80,6 @@ export const adminStations = Router();
 adminStations.use(requireAuth);
 adminStations.use(requireRole("admin"));
 
-// GET /api/admin/stations — перелік ідентифікаторів усіх станцій
 adminStations.get("/", async (req, res) => {
   const all = await Station.find({});
   res.json({ stations: all.map(s => s.stationId) });
