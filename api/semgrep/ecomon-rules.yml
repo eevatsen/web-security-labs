@@ -1,0 +1,24 @@
+rules:
+  - id: ecomon-sql-template-literal
+    languages: [javascript]
+    severity: ERROR
+    message: "SQL-запит формується шаблонним рядком. Використовуйте параметризацію через ?."
+    metadata: { cwe: "CWE-89", owasp: "A05:2025" }
+    pattern-either:
+      - pattern: "$DB.prepare(`...${$X}...`)"
+      - patterns:
+          - pattern: |
+              const $SQL = `...${$X}...`;
+              ...
+              $DB.prepare($SQL)
+
+  - id: ecomon-dangerously-set-html
+    languages: [typescript]
+    severity: WARNING
+    message: "dangerouslySetInnerHTML вимикає автоекранування React. Значення має пройти санітизацію або виводитися як текст."
+    metadata: { cwe: "CWE-79", owasp: "A05:2025" }
+    patterns:
+      - pattern: |
+          <$EL dangerouslySetInnerHTML={{ __html: $X }} />
+      - pattern-not: |
+          <$EL dangerouslySetInnerHTML={{ __html: sanitizeNote(...) }} />

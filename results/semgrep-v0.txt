@@ -1,0 +1,13 @@
+Static scan (ecomon-rules.yml): 12 findings
+api/src/lib/db.sqlite.js:24 [ERROR] ecomon-sql-template-literal: db.prepare(`CREATE TABLE IF NOT EXISTS ${name} (id TEXT PRIMARY KEY, doc TEXT NOT NULL)`).run();
+api/src/lib/db.sqlite.js:74 [ERROR] ecomon-sql-template-literal: return db.prepare(`SELECT doc FROM ${this.name}`).all().map(r => revive(JSON.parse(r.doc)));
+api/src/lib/db.sqlite.js:86 [ERROR] ecomon-sql-template-literal: db.prepare(`INSERT INTO ${this.name} (id, doc) VALUES (?, ?)`).run(_id, JSON.stringify(full));
+api/src/lib/db.sqlite.js:93 [ERROR] ecomon-sql-template-literal: const rows = db.prepare(`SELECT id, doc FROM ${this.name}`).all();
+api/src/lib/db.sqlite.js:94 [ERROR] ecomon-sql-template-literal: const del = db.prepare(`DELETE FROM ${this.name} WHERE id = ?`);
+api/src/lib/db.sqlite.js:102 [ERROR] ecomon-sql-template-literal: const rows = db.prepare(`SELECT id, doc FROM ${this.name}`).all();
+api/src/lib/db.sqlite.js:103 [ERROR] ecomon-sql-template-literal: const upd = db.prepare(`UPDATE ${this.name} SET doc = ? WHERE id = ?`);
+api/src/lib/db.sqlite.js:120 [ERROR] ecomon-sql-template-literal: const rows = db.prepare(`SELECT id, doc FROM ${this.name}`).all();
+api/src/lib/db.sqlite.js:125 [ERROR] ecomon-sql-template-literal: db.prepare(`UPDATE ${this.name} SET doc = ? WHERE id = ?`).run(JSON.stringify(updated), r.id);
+api/src/routes/reports.js:51 [ERROR] ecomon-sql-template-literal: const sql = `SELECT id, station_id, city, title, author
+dashboard/app/stations/SearchForm.tsx:24 [WARNING] ecomon-dangerously-set-html: Знайдено за запитом «<span dangerouslySetInnerHTML={{ __html: String(result.query?.name ?? "") }} />»:
+dashboard/app/stations/page.tsx:50 [WARNING] ecomon-dangerously-set-html: dangerouslySetInnerHTML={{ __html: s.note || "<span style='color:#9aa'>немає</span>" }}

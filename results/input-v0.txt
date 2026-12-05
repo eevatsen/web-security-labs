@@ -1,0 +1,22 @@
+FAIL SQL легітимний пошук без поля sql — status=200, count=2, hasSql=true
+FAIL SQL параметризація (літеральна лапка) — status=400, count=undefined, hasSql=true
+FAIL SQL відхилення масиву ?city=a&city=b — status=200, error=undefined
+PASS Пошук станцій легітимний рядок — status=200
+FAIL Пошук станцій відхилення об'єкта-оператора — status=200, error=undefined
+FAIL Вхід відхилення нерядкового username — status=401, error=invalid_credentials
+PASS Телеметрія коректні показники — status=202
+FAIL Телеметрія відхилення позамежних значень — status=202, error=undefined
+FAIL Телеметрія відхилення зайвого поля — status=202, error=undefined
+FAIL Імпорт із валідацією рядків (imported/skipped) — status=200, body={"ok":true,"imported":3}
+FAIL CSRF відхилення PUT із cookie без X-CSRF-Token — status=200, error=undefined
+FAIL CSRF відхилення Sec-Fetch-Site: same-site — status=200, error=undefined
+FAIL CSRF легітимне збереження через GET /auth/csrf — get=404, put=0
+FAIL Зіпсований JSON -> 400 bad_request без stack trace — status=400, body=<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Error</tit
+FAIL Непідтримуваний Content-Type text/plain -> 415 — status=200, error=undefined
+FAIL PUT /note без поля note -> 400 invalid_note — status=200, error=undefined
+FAIL Невідомий маршрут -> JSON 404 not_found — status=404, body={}
+Невідповідностей: 15
