@@ -14,6 +14,8 @@ import {
 import { createTotpSetup, verifyTotpCode } from "../auth/mfa.js";
 import { requireAuth } from "../auth/requireAuth.js";
 import { loginLimiter, mfaLimiter } from "../security/rateLimit.js";
+import { issueCsrfToken } from "../security/csrf.js";
+import { loginSchema } from "../validation/schemas.js";
 import { config } from "../config.js";
 
 export const auth = Router();
@@ -56,15 +58,17 @@ async function issueSessionResponse(res, user) {
   return res.json({ ok: true, role: user.role, username: user.username });
 }
 
-// POST /auth/login { username, password }
+// POST /auth/login { username, password } — перевірка схеми Zod перед зверненням до БД
 auth.post("/login", loginLimiter, async (req, res) => {
-  const { username, password } = req.body || {};
+  const parsed = loginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "invalid_request" });
+  }
+  const { username, password } = parsed.data;
   const user = await User.findOne({ username });
 
   const now = new Date();
   const isLocked = Boolean(user?.lockedUntil && new Date(user.lockedUntil) > now);
-
-  // Для заблокованого акаунта виконуємо фіктивну перевірку (user = null) для однакового часу й тіла відповіді
   const check = await verifyUserPassword(isLocked ? null : user, password);
 
   if (isLocked || !check.valid) {
@@ -79,7 +83,6 @@ auth.post("/login", loginLimiter, async (req, res) => {
     return res.status(401).json({ error: "invalid_credentials" });
   }
 
-  // Скидання лічильника невдач і прозора міграція / перехешування пароля
   const updates = { failedLogins: 0, lockedUntil: null };
   if (check.needsMigration || check.needsRehash) {
     updates.passwordHash = await hashPassword(password);
@@ -87,13 +90,18 @@ auth.post("/login", loginLimiter, async (req, res) => {
   }
   await User.updateMany({ username: user.username }, { $set: updates });
 
-  // Якщо ввімкнено TOTP MFA — видаємо лише проміжний короткоживучий токен без cookie сесії
   if (user.mfaEnabled) {
     const mfaToken = issueMfaToken(user);
     return res.json({ mfaRequired: true, mfaToken });
   }
 
   return issueSessionResponse(res, user);
+});
+
+// GET /auth/csrf — видача HMAC-токена CSRF без кешування
+auth.get("/csrf", requireAuth, (req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.json({ csrfToken: issueCsrfToken(req.user.sub) });
 });
 
 // POST /auth/refresh
@@ -131,7 +139,7 @@ auth.post("/logout", async (req, res) => {
   return res.json({ ok: true });
 });
 
-// POST /auth/mfa/setup — генерація секрету TOTP та шифрування AES-256-GCM
+// POST /auth/mfa/setup
 auth.post("/mfa/setup", requireAuth, async (req, res) => {
   const user = await User.findOne({ username: req.user.username });
   if (!user) return res.status(401).json({ error: "unauthorized" });
@@ -145,7 +153,7 @@ auth.post("/mfa/setup", requireAuth, async (req, res) => {
   return res.json({ otpauthUri });
 });
 
-// POST /auth/mfa/enable { code } — активація MFA після першого правильного коду
+// POST /auth/mfa/enable
 auth.post("/mfa/enable", requireAuth, mfaLimiter, async (req, res) => {
   const user = await User.findOne({ username: req.user.username });
   if (!user || !user.totpSecret) return res.status(400).json({ error: "mfa_not_initialized" });
@@ -161,7 +169,7 @@ auth.post("/mfa/enable", requireAuth, mfaLimiter, async (req, res) => {
   return res.json({ ok: true, mfaEnabled: true });
 });
 
-// POST /auth/mfa/verify { mfaToken, code } — завершення входу другим фактором із захистом від повтору
+// POST /auth/mfa/verify
 auth.post("/mfa/verify", mfaLimiter, async (req, res) => {
   const { mfaToken, code } = req.body || {};
   const payload = verifyMfaToken(mfaToken);
@@ -185,7 +193,7 @@ auth.post("/mfa/verify", mfaLimiter, async (req, res) => {
   return issueSessionResponse(res, user);
 });
 
-// GET /auth/me — без персональних даних
+// GET /auth/me
 auth.get("/me", requireAuth, (req, res) => {
   res.json({
     user: {

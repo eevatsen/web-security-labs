@@ -1,16 +1,25 @@
 "use client";
 import { useState } from "react";
 
-// Форма збереження примітки оператора. Запит змінює стан на сервері (PUT).
+// Форма збереження примітки оператора з отриманням HMAC CSRF-токена перед надсиланням
 export default function StationNote({ stationId }: { stationId: string }) {
   const [note, setNote] = useState("");
   const [status, setStatus] = useState("");
 
   async function save() {
     setStatus("Збереження…");
-    const r = await fetch(`/api/stations/${stationId}/note`, {
+    const csrfRes = await fetch("/api/csrf", { cache: "no-store" });
+    if (!csrfRes.ok) {
+      setStatus("Не вдалося отримати CSRF-токен.");
+      return;
+    }
+    const { csrfToken } = await csrfRes.json();
+    const r = await fetch(`/api/stations/${encodeURIComponent(stationId)}/note`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-csrf-token": csrfToken,
+      },
       body: JSON.stringify({ note }),
     });
     setStatus(r.ok ? "Збережено. Оновіть сторінку." : "Помилка збереження.");

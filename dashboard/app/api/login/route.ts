@@ -1,8 +1,9 @@
 import { API_BASE } from "../../../lib/api";
+import { isSameOriginRequest, csrfRejectedResponse } from "../../../lib/csrf";
 
-// Проксі входу: приймає логін/пароль, звертається до API, переносить cookie
-// з відповіді API у відповідь браузеру.
 export async function POST(req: Request) {
+  if (!isSameOriginRequest(req)) return csrfRejectedResponse();
+
   const body = await req.text();
   const upstream = await fetch(`${API_BASE}/auth/login`, {
     method: "POST",
@@ -13,7 +14,6 @@ export async function POST(req: Request) {
     status: upstream.status,
     headers: { "content-type": "application/json" },
   });
-  // Кожну cookie переносимо окремим заголовком (access і refresh).
   for (const c of upstream.headers.getSetCookie()) res.headers.append("set-cookie", c);
   return res;
 }
