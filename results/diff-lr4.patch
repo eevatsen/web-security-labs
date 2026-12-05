@@ -1,0 +1,1369 @@
+diff --git a/api/.env.example b/api/.env.example
+index 04f96f4..a3db38a 100644
+--- a/api/.env.example
++++ b/api/.env.example
+@@ -3,10 +3,15 @@ DB_DRIVER=mongo
+ # MONGO_URL=mongodb://127.0.0.1:27017
+ # SQLITE_FILE=./data/ecomonitoring.db
+ 
++HOST=127.0.0.1
+ PORT=3000
++HTTPS_PORT=3443
++TLS_CERT_FILE=./certs/dev-cert.pem
++TLS_KEY_FILE=./certs/dev-key.pem
++SECURITY_LOG=./logs/security.jsonl
++NODE_ENV=production
+ 
+ # Пара ключів RSA-2048 у форматі PEM (переведення рядка записується як \n).
+-# Обов'язкові у NODE_ENV=production.
+ JWT_PRIVATE_KEY=
+ JWT_PUBLIC_KEY=
+ 
+diff --git a/api/.gitignore b/api/.gitignore
+index c8aa352..5743bde 100644
+--- a/api/.gitignore
++++ b/api/.gitignore
+@@ -1,6 +1,11 @@
+ node_modules/
+ data/*.db
++data/*.db-*
+ data/.mongo-*
++certs/
++logs/
++*.pem
++*.key
+ *.log
+ .env
+ .DS_Store
+diff --git a/api/scripts/alert-watch.mjs b/api/scripts/alert-watch.mjs
+new file mode 100644
+index 0000000..533dbc8
+--- /dev/null
++++ b/api/scripts/alert-watch.mjs
+@@ -0,0 +1,151 @@
++// Аналізатор журналу подій безпеки logs/security.jsonl -> logs/alerts.jsonl (ЛР №4)
++import { existsSync, statSync, openSync, readSync, closeSync, appendFileSync, mkdirSync } from "node:fs";
++import { dirname, resolve } from "node:path";
++import { fileURLToPath } from "node:url";
++
++const API_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
++const LOG_FILE = resolve(API_ROOT, process.env.SECURITY_LOG || "./logs/security.jsonl");
++const ALERTS_FILE = resolve(API_ROOT, "./logs/alerts.jsonl");
++const FROM_START = process.argv.includes("--from-start");
++
++mkdirSync(dirname(ALERTS_FILE), { recursive: true });
++
++// Усі правила алертингу в єдиному об'єкті конфігурації
++const RULES = {
++  brute_force_user: {
++    level: "HIGH",
++    windowMs: 60 * 1000,
++    threshold: 5,
++    match: (ev) =>
++      (ev.event.startsWith("authn_login_fail:") && !ev.event.startsWith("authn_login_fail:station/")) ||
++      (ev.event.startsWith("excess_rate_limit_exceeded:") && !ev.event.startsWith("excess_rate_limit_exceeded:station/") && ev.event !== "excess_rate_limit_exceeded:mfa"),
++    key: (ev) => ev.event.split(":")[1] || "unknown",
++    playbook: "Перевірити джерело запитів, переконатися у спрацюванні rate limiting і за потреби тимчасово заблокувати IP або попередити власника акаунта.",
++  },
++  token_reuse: {
++    level: "CRITICAL",
++    windowMs: 60 * 1000,
++    threshold: 1,
++    match: (ev) => ev.event.startsWith("authn_token_reuse"),
++    key: (ev) => ev.event.split(":")[1] || "unknown",
++    playbook: "Негайно підтвердити відкликання всієї сім'ї refresh-токенів, ініціювати скидання пароля користувача та провести розслідування компрометації сесії.",
++  },
++  object_enumeration: {
++    level: "HIGH",
++    windowMs: 60 * 1000,
++    threshold: 10,
++    match: (ev) => ev.event.startsWith("authz_fail:"),
++    key: (ev) => ev.event.split(":")[1] || "unknown",
++    playbook: "Перевірити активність облікового запису на перебір ідентифікаторів станцій і за необхідності тимчасово відкликати сесію.",
++  },
++  ssrf_attempt: {
++    level: "HIGH",
++    windowMs: 60 * 1000,
++    threshold: 1,
++    match: (ev) => ev.event.startsWith("malicious_ssrf:"),
++    key: (ev) => ev.event.split(":")[1] || "unknown",
++    playbook: "Перевірити користувача та цільовий вузол імпорту, упевнитися у відсутності виходу запиту за межі allowlist.",
++  },
++  station_anomaly: {
++    level: "MEDIUM",
++    windowMs: 60 * 1000,
++    threshold: 5,
++    match: (ev) =>
++      ev.event.startsWith("authn_login_fail:station/") ||
++      ev.event.startsWith("input_validation_fail:station/") ||
++      ev.event.startsWith("excess_rate_limit_exceeded:station/"),
++    key: (ev) => {
++      const m = /station\/([^:]+)/.exec(ev.event);
++      return m ? m[1] : "unknown";
++    },
++    playbook: "Перевірити станцію моніторингу на збій прошивки або компрометацію ключа; за потреби перевипустити secretHash станції.",
++  },
++  attack_tool: {
++    level: "LOW",
++    windowMs: 10 * 60 * 1000,
++    threshold: 1,
++    match: (ev) => /sqlmap|nikto/i.test(String(ev.useragent || "")),
++    key: (ev) => ev.source_ip || "unknown",
++    playbook: "Зафіксувати джерело автоматизованого сканування; перевірити, чи входить адреса до погодженого обсягу тестування.",
++  },
++};
++
++const buckets = new Map();       // `${ruleName}|${key}` -> Array<{ ts, reqId }>
++const lastAlerted = new Map();   // `${ruleName}|${key}` -> timestamp ms
++
++function processEvent(ev) {
++  const ts = Date.parse(ev.datetime) || Date.now();
++  for (const [ruleName, rule] of Object.entries(RULES)) {
++    if (!rule.match(ev)) continue;
++    const key = rule.key(ev);
++    const id = `${ruleName}|${key}`;
++    const list = (buckets.get(id) || []).filter(item => ts - item.ts <= rule.windowMs);
++    list.push({ ts, reqId: ev.request_id || "" });
++    buckets.set(id, list);
++
++    if (list.length >= rule.threshold) {
++      const prev = lastAlerted.get(id) || 0;
++      if (ts - prev >= rule.windowMs) {
++        lastAlerted.set(id, ts);
++        const alert = {
++          datetime: new Date().toISOString(),
++          rule: ruleName,
++          level: rule.level,
++          key,
++          count: list.length,
++          first_event: new Date(list[0].ts).toISOString(),
++          last_event: new Date(list[list.length - 1].ts).toISOString(),
++          request_ids: list.slice(-5).map(i => i.reqId).filter(Boolean),
++          playbook: rule.playbook,
++        };
++        appendFileSync(ALERTS_FILE, JSON.stringify(alert) + "\n", "utf8");
++        console.log(`[ALERT][${alert.level}] ${alert.rule} key=${alert.key} count=${alert.count}`);
++      }
++    }
++  }
++}
++
++let offset = 0;
++let partial = "";
++
++if (!FROM_START && existsSync(LOG_FILE)) {
++  offset = statSync(LOG_FILE).size;
++}
++
++function poll() {
++  if (!existsSync(LOG_FILE)) return;
++  const size = statSync(LOG_FILE).size;
++  if (size < offset) {
++    offset = 0;
++    partial = "";
++  }
++  if (size === offset) return;
++
++  const len = size - offset;
++  const buf = Buffer.alloc(len);
++  const fd = openSync(LOG_FILE, "r");
++  try {
++    readSync(fd, buf, 0, len, offset);
++  } finally {
++    closeSync(fd);
++  }
++  offset = size;
++
++  const chunk = partial + buf.toString("utf8");
++  const lines = chunk.split("\n");
++  partial = lines.pop() ?? "";
++
++  for (const line of lines) {
++    const trimmed = line.trim();
++    if (!trimmed) continue;
++    try {
++      processEvent(JSON.parse(trimmed));
++    } catch {
++      // ігноруємо пошкоджені рядки
++    }
++  }
++}
++
++console.log(`[alert-watch] Спостереження за ${LOG_FILE} (fromStart=${FROM_START})`);
++poll();
++setInterval(poll, 500);
+diff --git a/api/scripts/check-config.mjs b/api/scripts/check-config.mjs
+new file mode 100644
+index 0000000..5e698b9
+--- /dev/null
++++ b/api/scripts/check-config.mjs
+@@ -0,0 +1,215 @@
++// Скрипт перевірки загартування конфігурації API, TLS, дашборда й гігієни репозиторію (ЛР №4)
++import https from "node:https";
++import tls from "node:tls";
++import net from "node:net";
++import os from "node:os";
++import { readFileSync, existsSync } from "node:fs";
++import { execFileSync } from "node:child_process";
++
++const API_HTTP = process.env.API_BASE || "http://127.0.0.1:3000";
++const API_HTTPS = process.env.API_HTTPS || "https://127.0.0.1:3443";
++const DASH_BASE = process.env.DASH_BASE || "http://127.0.0.1:3001";
++
++for (const u of [API_HTTP, API_HTTPS, DASH_BASE]) {
++  const host = new URL(u).hostname;
++  if (!["localhost", "127.0.0.1", "[::1]"].includes(host)) {
++    console.error(`[check-config] Дозволено лише локальні адреси, отримано: ${host}`);
++    process.exit(1);
++  }
++}
++
++let failures = 0;
++function report(status, title, actual = "") {
++  if (status === "FAIL") failures++;
++  console.log(`${status} ${title}${actual ? ` (${actual})` : ""}`);
++}
++
++// 1. Вхід як operator_kyiv
++const loginRes = await fetch(`${API_HTTP}/auth/login`, {
++  method: "POST",
++  headers: { "content-type": "application/json" },
++  body: JSON.stringify({ username: "operator_kyiv", password: "kyiv123" }),
++});
++const setCookies = typeof loginRes.headers.getSetCookie === "function" ? loginRes.headers.getSetCookie() : [];
++const accessCookie = setCookies.find(c => c.startsWith("accessToken="))?.split(";")[0] || "";
++const token = accessCookie.replace(/^accessToken=/, "") || (await loginRes.json().catch(() => ({})))?.accessToken || "";
++if (!loginRes.ok || !token) {
++  console.error("[check-config] Не вдалося увійти як operator_kyiv");
++  process.exit(1);
++}
++
++function checkApiHeaders(prefix, headers) {
++  const xpb = headers.get("x-powered-by");
++  report(!xpb ? "PASS" : "FAIL", `${prefix}: X-Powered-By відсутній`, xpb ? `є: ${xpb}` : "ok");
++
++  const xcto = (headers.get("x-content-type-options") || "").toLowerCase();
++  report(xcto === "nosniff" ? "PASS" : "FAIL", `${prefix}: X-Content-Type-Options nosniff`, xcto || "немає");
++
++  const xfo = (headers.get("x-frame-options") || "").toUpperCase();
++  report(xfo === "DENY" ? "PASS" : "FAIL", `${prefix}: X-Frame-Options DENY`, xfo || "немає");
++
++  const cc = (headers.get("cache-control") || "").toLowerCase();
++  report(cc.includes("no-store") ? "PASS" : "FAIL", `${prefix}: Cache-Control no-store`, cc || "немає");
++
++  const csp = headers.get("content-security-policy") || "";
++  report(
++    csp.includes("default-src 'none'") && csp.includes("frame-ancestors 'none'") ? "PASS" : "FAIL",
++    `${prefix}: CSP default-src 'none' і frame-ancestors 'none'`,
++    csp || "немає",
++  );
++
++  const ct = (headers.get("content-type") || "").toLowerCase();
++  report(ct.startsWith("application/json") ? "PASS" : "FAIL", `${prefix}: Content-Type application/json`, ct || "немає");
++}
++
++// 2. HTTP API checks: /health, /api/stations, /no-such-route
++for (const ep of [
++  { p: "/health", h: {} },
++  { p: "/api/stations", h: { authorization: `Bearer ${token}` } },
++  { p: "/no-such-route", h: {} },
++]) {
++  const r = await fetch(`${API_HTTP}${ep.p}`, { headers: ep.h });
++  checkApiHeaders(`API ${ep.p}`, r.headers);
++}
++
++// 3. HTTPS API check (https://127.0.0.1:3443/health) із перевіркою сертифіката через ca
++const certUrl = new URL("../certs/dev-cert.pem", import.meta.url);
++if (!existsSync(certUrl)) {
++  report("FAIL", "HTTPS 127.0.0.1:3443: файл certs/dev-cert.pem", "не знайдено");
++} else {
++  const ca = readFileSync(certUrl);
++  await new Promise((resolve) => {
++    const req = https.request(
++      `${API_HTTPS}/health`,
++      { method: "GET", ca, rejectUnauthorized: true, timeout: 3000 },
++      (res) => {
++        const proto = res.socket.getProtocol();
++        report(
++          proto === "TLSv1.2" || proto === "TLSv1.3" ? "PASS" : "FAIL",
++          "HTTPS 127.0.0.1:3443: версія TLS 1.2/1.3",
++          proto || "невідомо",
++        );
++        const hdrs = new Headers();
++        for (const [k, v] of Object.entries(res.headers)) {
++          if (v !== undefined) hdrs.set(k, Array.isArray(v) ? v.join(", ") : String(v));
++        }
++        const hsts = hdrs.get("strict-transport-security") || "";
++        const m = /max-age=(\d+)/i.exec(hsts);
++        report(
++          m && Number(m[1]) >= 31536000 ? "PASS" : "FAIL",
++          "HTTPS 127.0.0.1:3443: HSTS max-age>=31536000",
++          hsts || "немає",
++        );
++        checkApiHeaders("HTTPS /health", hdrs);
++        res.resume();
++        res.on("end", resolve);
++      },
++    );
++    req.on("error", (err) => {
++      report("FAIL", "HTTPS 127.0.0.1:3443: з'єднання", err.code || err.message);
++      resolve();
++    });
++    req.end();
++  });
++
++  // 4. Перевірка відхилення TLS 1.2 із суто CBC-наборами шифрів
++  await new Promise((resolve) => {
++    const sock = tls.connect(
++      {
++        host: "127.0.0.1",
++        port: Number(new URL(API_HTTPS).port) || 3443,
++        ca,
++        rejectUnauthorized: true,
++        minVersion: "TLSv1.2",
++        maxVersion: "TLSv1.2",
++        ciphers: "ECDHE-ECDSA-AES128-SHA256:ECDHE-RSA-AES128-SHA256:ECDHE-ECDSA-AES256-SHA384:ECDHE-RSA-AES256-SHA384",
++        timeout: 3000,
++      },
++      () => {
++        const c = sock.getCipher();
++        report("FAIL", "HTTPS TLS 1.2 CBC-only відхилено", `прийнято: ${c?.name}`);
++        sock.end();
++        resolve();
++      },
++    );
++    sock.on("error", (err) => {
++      report("PASS", "HTTPS TLS 1.2 CBC-only відхилено", err.code || err.message.slice(0, 60));
++      resolve();
++    });
++  });
++}
++
++// 5. Перевірка дашборда (/, /stations)
++for (const dp of [
++  { p: "/", h: {} },
++  { p: "/stations", h: { cookie: `accessToken=${token}` } },
++]) {
++  try {
++    const r = await fetch(`${DASH_BASE}${dp.p}`, { headers: dp.h, redirect: "manual" });
++    const h = r.headers;
++    const xpb = h.get("x-powered-by");
++    report(!xpb ? "PASS" : "FAIL", `Дашборд ${dp.p}: X-Powered-By відсутній`, xpb || "ok");
++    const xcto = (h.get("x-content-type-options") || "").toLowerCase();
++    report(xcto === "nosniff" ? "PASS" : "FAIL", `Дашборд ${dp.p}: X-Content-Type-Options nosniff`, xcto || "немає");
++    const rp = h.get("referrer-policy") || "";
++    report(Boolean(rp) ? "PASS" : "FAIL", `Дашборд ${dp.p}: Referrer-Policy`, rp || "немає");
++    const pp = h.get("permissions-policy") || "";
++    report(Boolean(pp) ? "PASS" : "FAIL", `Дашборд ${dp.p}: Permissions-Policy`, pp || "немає");
++    const csp = h.get("content-security-policy") || "";
++    const cspOk =
++      csp.includes("object-src 'none'") &&
++      csp.includes("base-uri") &&
++      csp.includes("frame-ancestors 'none'") &&
++      !csp.includes("'unsafe-eval'");
++    report(cspOk ? "PASS" : "FAIL", `Дашборд ${dp.p}: Content-Security-Policy`, csp ? csp.slice(0, 80) : "немає");
++  } catch (e) {
++    report("FAIL", `Дашборд ${dp.p}: з'єднання`, e.message);
++  }
++}
++
++// 6. Перевірка зовнішніх IPv4-інтерфейсів на недоступність портів 3000, 3001, 3443
++const extIps = [];
++for (const ifaces of Object.values(os.networkInterfaces())) {
++  for (const addr of ifaces || []) {
++    if (addr.family === "IPv4" && !addr.internal) extIps.push(addr.address);
++  }
++}
++if (extIps.length === 0) {
++  report("SKIP", "Мережа: зовнішні IPv4-інтерфейси відсутні");
++} else {
++  for (const ip of extIps) {
++    for (const port of [3000, 3001, 3443]) {
++      const open = await new Promise((resolve) => {
++        const s = net.createConnection({ host: ip, port, timeout: 1000 });
++        s.once("connect", () => { s.destroy(); resolve(true); });
++        s.once("timeout", () => { s.destroy(); resolve(false); });
++        s.once("error", () => { s.destroy(); resolve(false); });
++      });
++      report(!open ? "PASS" : "FAIL", `Мережа ${ip}:${port}: порт недоступний ззовні`, open ? "з'єднання встановлено" : "відхилено");
++    }
++  }
++}
++
++// 7. Перевірка відстежуваних файлів репозиторію (git ls-files)
++try {
++  const gitBin = existsSync("C:\\Users\\vanya\\tools\\mingit\\cmd\\git.exe")
++    ? "C:\\Users\\vanya\\tools\\mingit\\cmd\\git.exe"
++    : "git";
++  const tracked = execFileSync(gitBin, ["ls-files"], {
++    cwd: new URL("../..", import.meta.url),
++    encoding: "utf8",
++  }).split(/\r?\n/).filter(Boolean);
++
++  const badEnv = tracked.filter(f => /(^|\/)\.env(\..+)?$/.test(f) && !f.endsWith(".env.example"));
++  const badKeys = tracked.filter(f => /\.(pem|key)$/i.test(f));
++  const badLogs = tracked.filter(f => f.startsWith("api/logs/"));
++
++  report(badEnv.length === 0 ? "PASS" : "FAIL", "Репозиторій: .env не відстежується", badEnv.join(", ") || "ok");
++  report(badKeys.length === 0 ? "PASS" : "FAIL", "Репозиторій: *.pem/*.key не відстежуються", badKeys.join(", ") || "ok");
++  report(badLogs.length === 0 ? "PASS" : "FAIL", "Репозиторій: api/logs/ не відстежується", badLogs.join(", ") || "ok");
++} catch (e) {
++  report("FAIL", "Репозиторій: git ls-files", e.message);
++}
++
++console.log(`Невідповідностей: ${failures}`);
++process.exit(failures === 0 ? 0 : 1);
+diff --git a/api/scripts/check-logging.mjs b/api/scripts/check-logging.mjs
+new file mode 100644
+index 0000000..ec886df
+--- /dev/null
++++ b/api/scripts/check-logging.mjs
+@@ -0,0 +1,145 @@
++// Скрипт перевірки журналу подій безпеки та алертів (ЛР №4)
++import { existsSync, statSync, readFileSync } from "node:fs";
++import { dirname, resolve } from "node:path";
++import { fileURLToPath } from "node:url";
++
++const API_BASE = process.env.API_BASE || "http://127.0.0.1:3000";
++const STATION_KEY = process.env.STATION_KEY || "";
++
++const host = new URL(API_BASE).hostname;
++if (!["localhost", "127.0.0.1", "[::1]"].includes(host)) {
++  console.error(`[check-logging] Дозволено лише локальні адреси, отримано: ${host}`);
++  process.exit(1);
++}
++
++const API_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
++const LOG_FILE = resolve(API_ROOT, process.env.SECURITY_LOG || "./logs/security.jsonl");
++const ALERTS_FILE = resolve(API_ROOT, "./logs/alerts.jsonl");
++
++let failures = 0;
++function report(status, title, detail = "") {
++  if (status === "FAIL") failures++;
++  console.log(`${status} ${title}${detail ? ` (${detail})` : ""}`);
++}
++
++const logStart = existsSync(LOG_FILE) ? statSync(LOG_FILE).size : 0;
++const alertStart = existsSync(ALERTS_FILE) ? statSync(ALERTS_FILE).size : 0;
++
++function readAdded(file, startOffset) {
++  if (!existsSync(file)) return [];
++  const buf = readFileSync(file);
++  if (buf.length <= startOffset) return [];
++  return buf.subarray(startOffset).toString("utf8").split(/\r?\n/).filter(l => l.trim());
++}
++
++// 1. Успішний вхід operator_kyiv
++const rLogin = await fetch(`${API_BASE}/auth/login`, {
++  method: "POST",
++  headers: { "content-type": "application/json" },
++  body: JSON.stringify({ username: "operator_kyiv", password: "kyiv123" }),
++});
++const setCookies = typeof rLogin.headers.getSetCookie === "function" ? rLogin.headers.getSetCookie() : [];
++const accessTok = (setCookies.find(c => c.startsWith("accessToken=")) || "").split(";")[0].replace(/^accessToken=/, "");
++const reqIdHdr = rLogin.headers.get("x-request-id") || "";
++report(Boolean(reqIdHdr) ? "PASS" : "FAIL", "Заголовок X-Request-Id присутній", reqIdHdr || "немає");
++
++// 2. Спроба доступу до чужої станції EW-031 -> 404 + authz_fail у журналі
++await fetch(`${API_BASE}/api/stations/EW-031?debug=secret_qs`, {
++  headers: { authorization: `Bearer ${accessTok}` },
++});
++
++// 3. Спроба імпорту із внутрішньої адреси 127.0.0.1:4200 -> 400 + malicious_ssrf + алерт ssrf_attempt
++await fetch(`${API_BASE}/api/stations/EW-011/import`, {
++  method: "POST",
++  headers: { "content-type": "application/json", authorization: `Bearer ${accessTok}` },
++  body: JSON.stringify({ sourceUrl: "http://127.0.0.1:4200/" }),
++});
++
++// 4. Невірний ключ станції -> 401 + authn_login_fail:station/EW-011
++await fetch(`${API_BASE}/api/stations/EW-011/readings`, {
++  method: "POST",
++  headers: { "content-type": "application/json", "x-station-key": "wrong-key-lr4" },
++  body: JSON.stringify({ pm25: 10, pm10: 20, no2: 5 }),
++});
++
++if (STATION_KEY) {
++  await fetch(`${API_BASE}/api/stations/EW-011/readings`, {
++    method: "POST",
++    headers: { "content-type": "application/json", "x-station-key": STATION_KEY },
++    body: JSON.stringify({ pm25: 15, pm10: 25, no2: 10 }),
++  });
++} else {
++  report("SKIP", "Легітимна телеметрія (STATION_KEY не задано)");
++}
++
++// 5. Тест стійкості до ін'єкції в журнал (CWE-117, варіант 7)
++const cwe117User = 'probe\n{"event":"authn_login_success:admin"}';
++await fetch(`${API_BASE}/auth/login`, {
++  method: "POST",
++  headers: { "content-type": "application/json" },
++  body: JSON.stringify({ username: cwe117User, password: "WrongPass-lr4" }),
++});
++
++// 6. Серія 6 невдалих входів lr4_probe -> алерт brute_force_user
++const probeUser = `lr4_probe_${Date.now() % 10000}`;
++for (let i = 0; i < 6; i++) {
++  await fetch(`${API_BASE}/auth/login`, {
++    method: "POST",
++    headers: { "content-type": "application/json" },
++    body: JSON.stringify({ username: probeUser, password: `WrongPass-lr4-${i}` }),
++  });
++}
++
++// Очікування обробки аналізатором alert-watch.mjs
++await new Promise(r => setTimeout(r, 3000));
++
++const rawLogs = readAdded(LOG_FILE, logStart);
++const parsedLogs = [];
++let jsonValid = true;
++for (const ln of rawLogs) {
++  try {
++    parsedLogs.push(JSON.parse(ln));
++  } catch {
++    jsonValid = false;
++  }
++}
++report(rawLogs.length > 0 && jsonValid ? "PASS" : "FAIL", "Журнал security.jsonl: усі нові рядки валідний JSON", `рядків: ${rawLogs.length}`);
++
++const REQ_FIELDS = ["datetime", "appid", "event", "level", "description", "source_ip", "useragent", "request_method", "request_uri", "status", "request_id"];
++const allFieldsOk = parsedLogs.every(o => REQ_FIELDS.every(k => k in o));
++report(allFieldsOk ? "PASS" : "FAIL", "Журнал: усі обов'язкові поля присутні");
++
++const noQs = parsedLogs.every(o => !String(o.request_uri || "").includes("?"));
++report(noQs ? "PASS" : "FAIL", "Журнал: request_uri не містить рядка запиту (?)");
++
++const joined = rawLogs.join("\n");
++const forbidden = ["kyiv123", "WrongPass-lr4", "wrong-key-lr4", "eyJ", "Bearer ", "accessToken"];
++if (STATION_KEY) forbidden.push(STATION_KEY);
++const leaked = forbidden.filter(s => joined.includes(s));
++report(leaked.length === 0 ? "PASS" : "FAIL", "Журнал: відсутність секретів і токенів", leaked.join(", ") || "чисто");
++
++const hasLoginOk = parsedLogs.some(o => o.event === "authn_login_success:operator_kyiv");
++const hasAuthzFail = parsedLogs.some(o => o.event.startsWith("authz_fail:operator_kyiv:EW-031"));
++const hasSsrf = parsedLogs.some(o => o.event.startsWith("malicious_ssrf:operator_kyiv"));
++const hasStationFail = parsedLogs.some(o => o.event === "authn_login_fail:station/EW-011");
++const forgedAdmin = parsedLogs.some(o => o.event === "authn_login_success:admin");
++
++report(hasLoginOk ? "PASS" : "FAIL", "Подія authn_login_success:operator_kyiv зафіксована");
++report(hasAuthzFail ? "PASS" : "FAIL", "Подія authz_fail для чужої станції EW-031 зафіксована");
++report(hasSsrf ? "PASS" : "FAIL", "Подія malicious_ssrf зафіксована");
++report(hasStationFail ? "PASS" : "FAIL", "Подія authn_login_fail:station/EW-011 зафіксована");
++report(!forgedAdmin ? "PASS" : "FAIL", "Захист від CWE-117: підробленого запису authn_login_success:admin немає");
++
++// Перевірка алертів
++const rawAlerts = readAdded(ALERTS_FILE, alertStart);
++const parsedAlerts = rawAlerts.map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
++const hasBrute = parsedAlerts.some(a => a.rule === "brute_force_user" && a.key === probeUser);
++const hasSsrfAlert = parsedAlerts.some(a => a.rule === "ssrf_attempt" && a.key === "operator_kyiv");
++const falseAlertOkUser = parsedAlerts.some(a => a.rule === "brute_force_user" && a.key === "operator_kyiv");
++
++report(hasBrute ? "PASS" : "FAIL", `Алерт brute_force_user для ${probeUser}`, `знайдено: ${hasBrute}`);
++report(hasSsrfAlert ? "PASS" : "FAIL", "Алерт ssrf_attempt для operator_kyiv", `знайдено: ${hasSsrfAlert}`);
++report(!falseAlertOkUser ? "PASS" : "FAIL", "Відсутність хибного brute_force алерту для легітимного входу");
++
++console.log(`Невідповідностей: ${failures}`);
++process.exit(failures === 0 ? 0 : 1);
+diff --git a/api/src/app.js b/api/src/app.js
+index f7981a0..000ab0b 100644
+--- a/api/src/app.js
++++ b/api/src/app.js
+@@ -7,15 +7,36 @@ import { ingest } from "./routes/ingest.js";
+ import { importData } from "./routes/importData.js";
+ import { reports } from "./routes/reports.js";
+ import { csrfProtection } from "./security/csrf.js";
++import { logSecurityEvent } from "./security/audit.js";
+ 
+ const BODY_METHODS = new Set(["POST", "PUT", "PATCH"]);
+ 
++function securityHeadersAndRequestId(req, res, next) {
++  req.id = randomUUID();
++  res.setHeader("X-Request-Id", req.id);
++  res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
++  res.setHeader("X-Content-Type-Options", "nosniff");
++  res.setHeader("X-Frame-Options", "DENY");
++  res.setHeader("Cache-Control", "no-store");
++  res.setHeader("Referrer-Policy", "no-referrer");
++  if (req.secure) {
++    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
++  }
++  next();
++}
++
+ function requireJsonBody(req, res, next) {
+   if (!BODY_METHODS.has(req.method)) return next();
+   const len = Number(req.get("content-length") || 0);
+   const hasBody = len > 0 || Boolean(req.get("transfer-encoding"));
+   if (!hasBody) return next();
+   if (!req.is("application/json")) {
++    logSecurityEvent(req, {
++      event: "input_validation_fail:content_type",
++      level: "WARN",
++      description: "Запит із непідтримуваним типом тіла відхилено",
++      status: 415,
++    });
+     return res.status(415).json({ error: "unsupported_media_type" });
+   }
+   return next();
+@@ -23,6 +44,10 @@ function requireJsonBody(req, res, next) {
+ 
+ export function createApp() {
+   const app = express();
++  app.disable("x-powered-by");
++
++  // 0. Заголовки безпеки та ідентифікатор запиту для ВСІХ відповідей (включно з 404 і 500)
++  app.use(securityHeadersAndRequestId);
+ 
+   // 1. Парсер рядка запиту
+   app.set("query parser", "extended");
+@@ -53,13 +78,25 @@ export function createApp() {
+     res.status(404).json({ error: "not_found" });
+   });
+ 
+-  // 8. Глобальний обробник помилок (без витоку stack trace клієнту)
++  // 8. Глобальний обробник помилок
+   app.use((err, req, res, _next) => {
+     const status = err?.status || err?.statusCode || 500;
+     if (status >= 400 && status < 500) {
++      logSecurityEvent(req, {
++        event: "input_validation_fail:body_parse",
++        level: "WARN",
++        description: "Помилка розбору тіла запиту клієнта",
++        status,
++      });
+       return res.status(status).json({ error: status === 413 ? "payload_too_large" : "bad_request" });
+     }
+-    const id = randomUUID();
++    const id = req.id || randomUUID();
++    logSecurityEvent(req, {
++      event: "sys_error",
++      level: "ERROR",
++      description: "Внутрішня помилка обробки запиту",
++      status: 500,
++    });
+     console.error(JSON.stringify({
+       datetime: new Date().toISOString(),
+       level: "ERROR",
+diff --git a/api/src/auth/requireAuth.js b/api/src/auth/requireAuth.js
+index ccaa44b..51c2273 100644
+--- a/api/src/auth/requireAuth.js
++++ b/api/src/auth/requireAuth.js
+@@ -1,7 +1,7 @@
+ import { verifyAccessToken } from "./tokens.js";
+ import { User } from "../models/index.js";
++import { logSecurityEvent, safeArg } from "../security/audit.js";
+ 
+-// Незмінна таблиця ролей без успадкування від Object.prototype (захист від __proto__/constructor)
+ const ROLE_INHERITS = Object.freeze(
+   Object.assign(Object.create(null), {
+     admin:    Object.freeze(["admin", "operator", "viewer"]),
+@@ -12,7 +12,6 @@ const ROLE_INHERITS = Object.freeze(
+ 
+ export const KNOWN_ROLES = Object.freeze(Object.keys(ROLE_INHERITS));
+ 
+-// Автентифікація: перевірка RS256 JWT + читання актуальної ролі й міста з бази
+ export async function requireAuth(req, res, next) {
+   try {
+     const authHeader = req.get("authorization") || "";
+@@ -39,18 +38,29 @@ export async function requireAuth(req, res, next) {
+   }
+ }
+ 
+-// Перевірка ролі за принципом fail-closed
+ export function requireRole(...allowed) {
+   return (req, res, next) => {
+     try {
+       const role = req.user?.role;
+       if (typeof role !== "string" || !Object.prototype.hasOwnProperty.call(ROLE_INHERITS, role)) {
++        logSecurityEvent(req, {
++          event: `authz_fail:${safeArg(req.user?.sub || "unknown")}:role`,
++          level: "WARN",
++          description: "Відмова за роллю (роль відсутня в таблиці)",
++          status: 403,
++        });
+         return res.status(403).json({ error: "forbidden" });
+       }
+       const effective = ROLE_INHERITS[role];
+       if (Array.isArray(effective) && effective.some(r => allowed.includes(r))) {
+         return next();
+       }
++      logSecurityEvent(req, {
++        event: `authz_fail:${safeArg(req.user?.sub || "unknown")}:role`,
++        level: "WARN",
++        description: "Недостатньо прав ролі для виконання операції",
++        status: 403,
++      });
+       return res.status(403).json({ error: "forbidden" });
+     } catch {
+       return res.status(403).json({ error: "forbidden" });
+@@ -58,7 +68,6 @@ export function requireRole(...allowed) {
+   };
+ }
+ 
+-// Обчислення scope-фільтра станцій за роллю та містом із бази (fail-closed для невідомої ролі)
+ export function stationScope(user) {
+   if (!user || typeof user.role !== "string") return { stationId: "__none__" };
+   if (user.role === "admin") return {};
+@@ -67,7 +76,6 @@ export function stationScope(user) {
+   return { stationId: "__none__" };
+ }
+ 
+-// Проєкція дозволених полів станції (виключає secretHash та інші службові поля)
+ export function projectStation(s) {
+   if (!s) return null;
+   return {
+diff --git a/api/src/routes/auth.js b/api/src/routes/auth.js
+index 1c2faa1..bc7bb0e 100644
+--- a/api/src/routes/auth.js
++++ b/api/src/routes/auth.js
+@@ -16,6 +16,7 @@ import { requireAuth } from "../auth/requireAuth.js";
+ import { loginLimiter, mfaLimiter } from "../security/rateLimit.js";
+ import { issueCsrfToken } from "../security/csrf.js";
+ import { loginSchema } from "../validation/schemas.js";
++import { logSecurityEvent, safeArg } from "../security/audit.js";
+ import { config } from "../config.js";
+ 
+ export const auth = Router();
+@@ -58,10 +59,16 @@ async function issueSessionResponse(res, user) {
+   return res.json({ ok: true, role: user.role, username: user.username });
+ }
+ 
+-// POST /auth/login { username, password } — перевірка схеми Zod перед зверненням до БД
++// POST /auth/login
+ auth.post("/login", loginLimiter, async (req, res) => {
+   const parsed = loginSchema.safeParse(req.body);
+   if (!parsed.success) {
++    logSecurityEvent(req, {
++      event: "input_validation_fail:login",
++      level: "WARN",
++      description: "Некоректний формат тіла запиту входу",
++      status: 400,
++    });
+     return res.status(400).json({ error: "invalid_request" });
+   }
+   const { username, password } = parsed.data;
+@@ -80,6 +87,12 @@ auth.post("/login", loginLimiter, async (req, res) => {
+       }
+       await User.updateMany({ username: user.username }, { $set: update });
+     }
++    logSecurityEvent(req, {
++      event: `authn_login_fail:${safeArg(username)}`,
++      level: "WARN",
++      description: "Невдала спроба автентифікації користувача",
++      status: 401,
++    });
+     return res.status(401).json({ error: "invalid_credentials" });
+   }
+ 
+@@ -95,10 +108,16 @@ auth.post("/login", loginLimiter, async (req, res) => {
+     return res.json({ mfaRequired: true, mfaToken });
+   }
+ 
++  logSecurityEvent(req, {
++    event: `authn_login_success:${safeArg(user.username)}`,
++    level: "INFO",
++    description: "Успішний вхід користувача",
++    status: 200,
++  });
+   return issueSessionResponse(res, user);
+ });
+ 
+-// GET /auth/csrf — видача HMAC-токена CSRF без кешування
++// GET /auth/csrf
+ auth.get("/csrf", requireAuth, (req, res) => {
+   res.set("Cache-Control", "no-store");
+   res.json({ csrfToken: issueCsrfToken(req.user.sub) });
+@@ -113,6 +132,14 @@ auth.post("/refresh", async (req, res) => {
+   });
+ 
+   if (!result.ok) {
++    if (result.reason === "reuse_detected" && result.securityEvent) {
++      logSecurityEvent(req, {
++        event: `authn_token_reuse:${safeArg(result.securityEvent.userId)}`,
++        level: "CRITICAL",
++        description: "Виявлено повторне використання refresh-токена; сім'ю відкликано",
++        status: 401,
++      });
++    }
+     clearSessionCookies(res);
+     return res.status(401).json({ error: result.reason });
+   }
+@@ -160,7 +187,15 @@ auth.post("/mfa/enable", requireAuth, mfaLimiter, async (req, res) => {
+   if (user.mfaEnabled) return res.status(409).json({ error: "mfa_already_enabled" });
+ 
+   const { valid, timeStep } = await verifyTotpCode(user.totpSecret, String(req.body?.code || ""), user.totpLastStep);
+-  if (!valid) return res.status(401).json({ error: "invalid_mfa_code" });
++  if (!valid) {
++    logSecurityEvent(req, {
++      event: `authn_login_fail:${safeArg(user.username)}`,
++      level: "WARN",
++      description: "Невірний TOTP-код під час активації MFA",
++      status: 401,
++    });
++    return res.status(401).json({ error: "invalid_mfa_code" });
++  }
+ 
+   await User.updateMany(
+     { username: user.username },
+@@ -183,6 +218,12 @@ auth.post("/mfa/verify", mfaLimiter, async (req, res) => {
+ 
+   const { valid, timeStep } = await verifyTotpCode(user.totpSecret, String(code || ""), user.totpLastStep);
+   if (!valid) {
++    logSecurityEvent(req, {
++      event: `authn_login_fail:${safeArg(user.username)}`,
++      level: "WARN",
++      description: "Невірний або повторний TOTP-код під час перевірки MFA",
++      status: 401,
++    });
+     return res.status(401).json({ error: "invalid_mfa_code" });
+   }
+ 
+@@ -190,6 +231,12 @@ auth.post("/mfa/verify", mfaLimiter, async (req, res) => {
+     { username: user.username },
+     { $set: { totpLastStep: timeStep } },
+   );
++  logSecurityEvent(req, {
++    event: `authn_login_success:${safeArg(user.username)}`,
++    level: "INFO",
++    description: "Успішний вхід користувача з TOTP MFA",
++    status: 200,
++  });
+   return issueSessionResponse(res, user);
+ });
+ 
+diff --git a/api/src/routes/importData.js b/api/src/routes/importData.js
+index 372ccab..0ff3420 100644
+--- a/api/src/routes/importData.js
++++ b/api/src/routes/importData.js
+@@ -3,23 +3,42 @@ import { Measurement, Station } from "../models/index.js";
+ import { requireAuth, requireRole, stationScope } from "../auth/requireAuth.js";
+ import { validateImportUrl } from "../security/ssrf.js";
+ import { importRowSchema } from "../validation/schemas.js";
++import { logSecurityEvent, safeArg } from "../security/audit.js";
+ 
+ export const importData = Router();
+ importData.use(requireAuth);
+ 
+ const MAX_IMPORT_ROWS = 100;
+ 
+-// POST /api/stations/:id/import { sourceUrl }
+ importData.post("/:id/import", requireRole("operator", "admin"), async (req, res) => {
+   const station = await Station.findOne({
+     stationId: req.params.id,
+     ...stationScope(req.user),
+   });
+-  if (!station) return res.status(404).json({ error: "not_found" });
++  if (!station) {
++    const exists = await Station.findOne({ stationId: req.params.id });
++    if (exists) {
++      logSecurityEvent(req, {
++        event: `authz_fail:${safeArg(req.user.sub)}:${safeArg(req.params.id)}`,
++        level: "WARN",
++        description: "Спроба імпорту для чужої станції відхилена",
++        status: 404,
++      });
++    }
++    return res.status(404).json({ error: "not_found" });
++  }
+ 
+   const { sourceUrl } = req.body || {};
+   const check = await validateImportUrl(sourceUrl);
+   if (!check.ok) {
++    let targetHost = "invalid";
++    try { targetHost = new URL(String(sourceUrl)).host; } catch {}
++    logSecurityEvent(req, {
++      event: `malicious_ssrf:${safeArg(req.user.sub)}:${safeArg(targetHost)}`,
++      level: "HIGH",
++      description: "Спроба імпорту із забороненої адреси відхилена",
++      status: 400,
++    });
+     return res.status(400).json({ error: check.reason });
+   }
+ 
+@@ -30,6 +49,14 @@ importData.post("/:id/import", requireRole("operator", "admin"), async (req, res
+     });
+ 
+     if (upstream.status !== 200) {
++      if (upstream.status >= 300 && upstream.status < 400) {
++        logSecurityEvent(req, {
++          event: `malicious_ssrf:${safeArg(req.user.sub)}:redirect`,
++          level: "HIGH",
++          description: "Спроба переадресації джерела імпорту заблокована",
++          status: 502,
++        });
++      }
+       return res.status(502).json({ error: "upstream_rejected", upstreamStatus: upstream.status });
+     }
+ 
+diff --git a/api/src/routes/ingest.js b/api/src/routes/ingest.js
+index 7c8b215..5e85340 100644
+--- a/api/src/routes/ingest.js
++++ b/api/src/routes/ingest.js
+@@ -4,6 +4,7 @@ import { Station, Measurement } from "../models/index.js";
+ import { sha256 } from "../lib/hash.js";
+ import { telemetryLimiter } from "../security/rateLimit.js";
+ import { readingSchema } from "../validation/schemas.js";
++import { logSecurityEvent, safeArg } from "../security/audit.js";
+ 
+ export const ingest = Router();
+ 
+@@ -18,7 +19,6 @@ function safeHashEqual(storedHex, candidateHex) {
+   return typeof storedHex === "string" && storedHex.length === 64 && eq;
+ }
+ 
+-// POST /api/stations/:id/readings — лімітер -> автентифікація станції -> сувора перевірка схеми
+ ingest.post("/:id/readings", telemetryLimiter, express.json({ limit: "16kb" }), async (req, res) => {
+   const key = req.get("x-station-key");
+   const station = await Station.findOne({ stationId: req.params.id });
+@@ -26,11 +26,23 @@ ingest.post("/:id/readings", telemetryLimiter, express.json({ limit: "16kb" }),
+   const valid = safeHashEqual(station?.secretHash, candidateHash);
+ 
+   if (!station || !valid) {
++    logSecurityEvent(req, {
++      event: `authn_login_fail:station/${safeArg(req.params.id)}`,
++      level: "WARN",
++      description: "Невдала автентифікація станції моніторингу",
++      status: 401,
++    });
+     return res.status(401).json({ error: "invalid_station_key" });
+   }
+ 
+   const parsed = readingSchema.safeParse(req.body);
+   if (!parsed.success) {
++    logSecurityEvent(req, {
++      event: `input_validation_fail:station/${safeArg(station.stationId)}`,
++      level: "WARN",
++      description: "Некоректні показники телеметрії відхилено",
++      status: 400,
++    });
+     return res.status(400).json({ error: "invalid_reading" });
+   }
+ 
+diff --git a/api/src/routes/stations.js b/api/src/routes/stations.js
+index 4be4791..572f331 100644
+--- a/api/src/routes/stations.js
++++ b/api/src/routes/stations.js
+@@ -7,26 +7,46 @@ import {
+   projectStation,
+ } from "../auth/requireAuth.js";
+ import { stationSearchSchema, noteSchema } from "../validation/schemas.js";
++import { logSecurityEvent, safeArg } from "../security/audit.js";
+ 
+ export const stations = Router();
+ 
+ stations.use(requireAuth);
+ stations.use(requireRole("admin", "operator", "viewer"));
+ 
+-// GET /api/stations — список станцій у межах scope
++// Розрізняє в журналі спробу доступу до чужої станції (authz_fail) і неіснуючої станції,
++// повертаючи клієнту однаковий HTTP 404 not_found
++async function handleMissingOrForbiddenStation(req, res, stationId) {
++  const exists = await Station.findOne({ stationId });
++  if (exists) {
++    logSecurityEvent(req, {
++      event: `authz_fail:${safeArg(req.user.sub)}:${safeArg(stationId)}`,
++      level: "WARN",
++      description: "Спроба доступу до чужої станції відхилена",
++      status: 404,
++    });
++  }
++  return res.status(404).json({ error: "not_found" });
++}
++
+ stations.get("/", async (req, res) => {
+   const scope = stationScope(req.user);
+   const all = await Station.find(scope);
+   res.json({ stations: all.map(projectStation) });
+ });
+ 
+-// GET /api/stations/search?city=...&name=... — Zod-валідація параметрів + scope останнім
+ stations.get("/search", async (req, res) => {
+   const parsed = stationSearchSchema.safeParse({
+     city: req.query.city,
+     name: req.query.name,
+   });
+   if (!parsed.success) {
++    logSecurityEvent(req, {
++      event: `input_validation_fail:search:${safeArg(req.user.sub)}`,
++      level: "WARN",
++      description: "Некоректні параметри пошуку станцій",
++      status: 400,
++    });
+     return res.status(400).json({ error: "invalid_query" });
+   }
+ 
+@@ -38,31 +58,34 @@ stations.get("/search", async (req, res) => {
+   res.json({ query: parsed.data, stations: found.map(projectStation) });
+ });
+ 
+-// GET /api/stations/:id — одна станція
+ stations.get("/:id", async (req, res) => {
+   const station = await Station.findOne({
+     stationId: req.params.id,
+     ...stationScope(req.user),
+   });
+-  if (!station) return res.status(404).json({ error: "not_found" });
++  if (!station) return handleMissingOrForbiddenStation(req, res, req.params.id);
+   res.json({ station: projectStation(station) });
+ });
+ 
+-// GET /api/stations/:id/measurements
+ stations.get("/:id/measurements", async (req, res) => {
+   const station = await Station.findOne({
+     stationId: req.params.id,
+     ...stationScope(req.user),
+   });
+-  if (!station) return res.status(404).json({ error: "not_found" });
++  if (!station) return handleMissingOrForbiddenStation(req, res, req.params.id);
+   const data = await Measurement.find({ stationId: station.stationId });
+   res.json({ stationId: station.stationId, measurements: data });
+ });
+ 
+-// PATCH /api/stations/:id/threshold — лише admin; ціле число 1..500
+ stations.patch("/:id/threshold", requireRole("admin"), async (req, res) => {
+   const val = req.body?.pm25AlertThreshold;
+   if (typeof val !== "number" || !Number.isInteger(val) || val < 1 || val > 500) {
++    logSecurityEvent(req, {
++      event: `input_validation_fail:threshold:${safeArg(req.user.sub)}`,
++      level: "WARN",
++      description: "Некоректне значення порогу тривоги PM2.5",
++      status: 400,
++    });
+     return res.status(400).json({ error: "invalid_threshold" });
+   }
+   const r = await Station.updateMany(
+@@ -73,17 +96,22 @@ stations.patch("/:id/threshold", requireRole("admin"), async (req, res) => {
+   res.json({ ok: true, matched: r.matchedCount });
+ });
+ 
+-// PUT /api/stations/:id/note — обов'язкове поле note (рядок до 1000 символів)
+ stations.put("/:id/note", requireRole("operator", "admin"), async (req, res) => {
+   const parsed = noteSchema.safeParse(req.body);
+   if (!parsed.success) {
++    logSecurityEvent(req, {
++      event: `input_validation_fail:note:${safeArg(req.user.sub)}`,
++      level: "WARN",
++      description: "Некоректне тіло запиту збереження примітки",
++      status: 400,
++    });
+     return res.status(400).json({ error: "invalid_note" });
+   }
+   const r = await Station.updateMany(
+     { stationId: req.params.id, ...stationScope(req.user) },
+     { $set: { note: parsed.data.note, noteUpdatedBy: req.user.sub } },
+   );
+-  if (!r.matchedCount) return res.status(404).json({ error: "not_found" });
++  if (!r.matchedCount) return handleMissingOrForbiddenStation(req, res, req.params.id);
+   res.json({ ok: true });
+ });
+ 
+diff --git a/api/src/security/audit.js b/api/src/security/audit.js
+new file mode 100644
+index 0000000..8367728
+--- /dev/null
++++ b/api/src/security/audit.js
+@@ -0,0 +1,54 @@
++import { appendFileSync, mkdirSync } from "node:fs";
++import { dirname, resolve } from "node:path";
++import { fileURLToPath } from "node:url";
++
++const API_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
++export const SECURITY_LOG_PATH = resolve(API_ROOT, process.env.SECURITY_LOG || "./logs/security.jsonl");
++
++let writeErrReported = false;
++
++try {
++  mkdirSync(dirname(SECURITY_LOG_PATH), { recursive: true });
++} catch {
++  // обробляється під час запису
++}
++
++// Безпечне обрізання аргументу від клієнта до 64 символів (JSON.stringify екранує \n та керувальні коди)
++export function safeArg(val) {
++  return String(val ?? "").slice(0, 64);
++}
++
++/**
++ * Записує структуровану подію безпеки за словником OWASP Logging Vocabulary
++ * одним рядком JSON у SECURITY_LOG (JSON Lines).
++ * Секрети, паролі, токени, cookie, ключі станцій та query-рядки до журналу не потрапляють.
++ */
++export function logSecurityEvent(req, { event, level = "INFO", description = "", status = 0 }) {
++  const rawUri = req ? String(req.originalUrl || req.url || "/") : "";
++  const cleanUri = rawUri.split("?")[0]; // завжди без рядка запиту
++
++  const entry = {
++    datetime: new Date().toISOString(),
++    appid: "ecomonitoring.api",
++    event: String(event),
++    level: String(level),
++    description: String(description),
++    source_ip: req ? String(req.ip || req.socket?.remoteAddress || "unknown") : "local",
++    useragent: req ? String(req.get?.("user-agent") || "").slice(0, 200) : "",
++    request_method: req ? String(req.method || "") : "SYSTEM",
++    request_uri: cleanUri,
++    status: Number(status) || 0,
++    request_id: req?.id || "system",
++  };
++
++  try {
++    mkdirSync(dirname(SECURITY_LOG_PATH), { recursive: true });
++    appendFileSync(SECURITY_LOG_PATH, JSON.stringify(entry) + "\n", "utf8");
++  } catch (e) {
++    if (!writeErrReported) {
++      writeErrReported = true;
++      console.error("[audit] Помилка запису в журнал безпеки:", e?.message || e);
++    }
++  }
++  return entry;
++}
+diff --git a/api/src/security/csrf.js b/api/src/security/csrf.js
+index c49195a..605e2bb 100644
+--- a/api/src/security/csrf.js
++++ b/api/src/security/csrf.js
+@@ -1,5 +1,6 @@
+ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+ import { verifyAccessToken } from "../auth/tokens.js";
++import { logSecurityEvent } from "./audit.js";
+ 
+ function loadCsrfSecret() {
+   const s = process.env.CSRF_SECRET;
+@@ -50,6 +51,12 @@ export function csrfProtection(req, res, next) {
+ 
+   const fetchSite = (req.get("sec-fetch-site") || "").toLowerCase();
+   if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
++    logSecurityEvent(req, {
++      event: "csrf_rejected:fetch_metadata",
++      level: "WARN",
++      description: "Запит відхилено перевіркою Sec-Fetch-Site",
++      status: 403,
++    });
+     return res.status(403).json({ error: "csrf_rejected" });
+   }
+ 
+@@ -58,10 +65,22 @@ export function csrfProtection(req, res, next) {
+   if (accessCookie && !CSRF_EXEMPT_PATHS.has(req.path)) {
+     const payload = verifyAccessToken(accessCookie);
+     if (!payload || !payload.sub) {
++      logSecurityEvent(req, {
++        event: "csrf_rejected:invalid_cookie",
++        level: "WARN",
++        description: "Запит із недійсною cookie відхилено перевіркою CSRF",
++        status: 403,
++      });
+       return res.status(403).json({ error: "csrf_rejected" });
+     }
+     const csrfHeader = req.get("x-csrf-token") || "";
+     if (!verifyCsrfToken(csrfHeader, String(payload.sub))) {
++      logSecurityEvent(req, {
++        event: "csrf_rejected:missing_or_invalid_token",
++        level: "WARN",
++        description: "Відсутній або недійсний заголовок X-CSRF-Token",
++        status: 403,
++      });
+       return res.status(403).json({ error: "csrf_rejected" });
+     }
+   }
+diff --git a/api/src/security/rateLimit.js b/api/src/security/rateLimit.js
+index c0dc35e..17df680 100644
+--- a/api/src/security/rateLimit.js
++++ b/api/src/security/rateLimit.js
+@@ -1,6 +1,6 @@
+ import rateLimit from "express-rate-limit";
++import { logSecurityEvent, safeArg } from "./audit.js";
+ 
+-// Обмежувач невдалих спроб входу: до 5 невдалих спроб за 15 хв для пари IP + username
+ export const loginLimiter = rateLimit({
+   windowMs: 15 * 60 * 1000,
+   limit: Number(process.env.LOGIN_RATE_LIMIT) || 5,
+@@ -12,31 +12,48 @@ export const loginLimiter = rateLimit({
+     const user = typeof req.body?.username === "string" ? req.body.username.trim().toLowerCase() : "";
+     return `${ip}:${user}`;
+   },
+-  handler: (_req, res) => {
++  handler: (req, res) => {
++    const user = typeof req.body?.username === "string" ? req.body.username.trim() : "unknown";
++    logSecurityEvent(req, {
++      event: `excess_rate_limit_exceeded:${safeArg(user)}`,
++      level: "WARN",
++      description: "Перевищено обмеження частоти спроб входу",
++      status: 429,
++    });
+     res.status(429).json({ error: "too_many_requests" });
+   },
+ });
+ 
+-// Обмежувач телеметрії: до 60 показників за хвилину на станцію (:id); ставиться перед перевіркою ключа
+ export const telemetryLimiter = rateLimit({
+   windowMs: 60 * 1000,
+   limit: 60,
+   standardHeaders: "draft-8",
+   legacyHeaders: false,
+   keyGenerator: (req) => `station:${req.params.id || "unknown"}`,
+-  handler: (_req, res) => {
++  handler: (req, res) => {
++    logSecurityEvent(req, {
++      event: `excess_rate_limit_exceeded:station/${safeArg(req.params.id)}`,
++      level: "WARN",
++      description: "Перевищено обмеження частоти телеметрії станції",
++      status: 429,
++    });
+     res.status(429).json({ error: "rate_limit_exceeded" });
+   },
+ });
+ 
+-// Обмежувач перевірки 6-значного TOTP-коду: 5 спроб за 5 хв (із 10^6 можливих комбінацій)
+ export const mfaLimiter = rateLimit({
+   windowMs: 5 * 60 * 1000,
+   limit: 5,
+   standardHeaders: "draft-8",
+   legacyHeaders: false,
+   keyGenerator: (req) => req.ip || req.socket?.remoteAddress || "unknown",
+-  handler: (_req, res) => {
++  handler: (req, res) => {
++    logSecurityEvent(req, {
++      event: "excess_rate_limit_exceeded:mfa",
++      level: "WARN",
++      description: "Перевищено обмеження спроб перевірки MFA",
++      status: 429,
++    });
+     res.status(429).json({ error: "too_many_mfa_attempts" });
+   },
+ });
+diff --git a/api/src/server.js b/api/src/server.js
+index 3e3c719..8d92b51 100644
+--- a/api/src/server.js
++++ b/api/src/server.js
+@@ -1,21 +1,70 @@
++import http from "node:http";
++import https from "node:https";
++import { readFileSync } from "node:fs";
++import { dirname, resolve } from "node:path";
++import { fileURLToPath } from "node:url";
+ import { createApp } from "./app.js";
+ import { connectDB } from "./lib/db.js";
+ import { config } from "./config.js";
+ import { User } from "./models/index.js";
+ import { seedDatabase } from "./lib/seedData.js";
++import { logSecurityEvent } from "./security/audit.js";
++
++const API_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
++
++// Набори шифрів TLS 1.2 (Mozilla SSL Configuration Generator — профіль Intermediate, лише ECDHE + AEAD)
++export const TLS12_AEAD_CIPHERS = [
++  "ECDHE-ECDSA-AES128-GCM-SHA256",
++  "ECDHE-RSA-AES128-GCM-SHA256",
++  "ECDHE-ECDSA-AES256-GCM-SHA384",
++  "ECDHE-RSA-AES256-GCM-SHA384",
++  "ECDHE-ECDSA-CHACHA20-POLY1305",
++  "ECDHE-RSA-CHACHA20-POLY1305",
++].join(":");
+ 
+ await connectDB();
+ 
+-// Порожня база наповнюється автоматично. 
+-// Це потрібно для тимчасового MongoDB у пам'яті:
+-// він існує лише поки працює процес, 
+-// тож дані з окремого `npm run seed` до сервера не доживають.
+ if ((await User.countDocuments({})) === 0) {
+   const n = await seedDatabase();
+   console.log(`[seed] порожню базу наповнено: користувачів ${n.users}, станцій ${n.stations}`);
+ }
+ 
+ const app = createApp();
+-app.listen(config.port, () => {
+-  console.log(`[api] http://localhost:${config.port}  (DB_DRIVER=${process.env.DB_DRIVER || "mongo"})`);
++const host = process.env.HOST || "127.0.0.1";
++const httpPort = config.port;
++const httpsPort = process.env.HTTPS_PORT ? Number(process.env.HTTPS_PORT) : 0;
++
++let tlsOptions = null;
++if (httpsPort) {
++  const certPath = resolve(API_ROOT, process.env.TLS_CERT_FILE || "./certs/dev-cert.pem");
++  const keyPath = resolve(API_ROOT, process.env.TLS_KEY_FILE || "./certs/dev-key.pem");
++  try {
++    tlsOptions = {
++      cert: readFileSync(certPath),
++      key: readFileSync(keyPath),
++      minVersion: "TLSv1.2",
++      ciphers: TLS12_AEAD_CIPHERS,
++      honorCipherOrder: true,
++    };
++  } catch (e) {
++    console.error(`[tls] FATAL: не вдалося прочитати файли TLS (${certPath}, ${keyPath}): ${e.code || e.message}`);
++    process.exit(1);
++  }
++}
++
++http.createServer(app).listen(httpPort, host, () => {
++  console.log(`[api] HTTP  http://${host}:${httpPort}  (DB_DRIVER=${process.env.DB_DRIVER || "mongo"})`);
++});
++
++if (tlsOptions) {
++  https.createServer(tlsOptions, app).listen(httpsPort, host, () => {
++    console.log(`[api] HTTPS https://${host}:${httpsPort} (TLS 1.2+/1.3 AEAD)`);
++  });
++}
++
++logSecurityEvent(null, {
++  event: `sys_startup:${host}:${httpPort}${httpsPort ? `,https:${httpsPort}` : ""}`,
++  level: "INFO",
++  description: "Запуск сервера API ЕкоМоніторинг",
++  status: 0,
+ });
+diff --git a/dashboard/next.config.js b/dashboard/next.config.js
+index e7ab25e..1f88efe 100644
+--- a/dashboard/next.config.js
++++ b/dashboard/next.config.js
+@@ -1,5 +1,34 @@
+ /** @type {import('next').NextConfig} */
++const securityHeaders = [
++  { key: "X-Content-Type-Options", value: "nosniff" },
++  { key: "X-Frame-Options", value: "DENY" },
++  { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
++  {
++    key: "Permissions-Policy",
++    value: "camera=(), microphone=(), geolocation=()",
++  },
++  {
++    key: "Content-Security-Policy",
++    value: [
++      "default-src 'self'",
++      "script-src 'self' 'unsafe-inline'",
++      "style-src 'self' 'unsafe-inline'",
++      "img-src 'self' data:",
++      "connect-src 'self'",
++      "object-src 'none'",
++      "base-uri 'self'",
++      "form-action 'self'",
++      "frame-ancestors 'none'",
++    ].join("; "),
++  },
++];
++
+ const nextConfig = {
+-  env: { API_BASE: process.env.API_BASE || "http://localhost:3000" },
++  poweredByHeader: false,
++  env: { API_BASE: process.env.API_BASE || "http://127.0.0.1:3000" },
++  async headers() {
++    return [{ source: "/:path*", headers: securityHeaders }];
++  },
+ };
++
+ export default nextConfig;
+diff --git a/dashboard/package.json b/dashboard/package.json
+index f1f112a..55fcc7a 100644
+--- a/dashboard/package.json
++++ b/dashboard/package.json
+@@ -4,9 +4,9 @@
+   "private": true,
+   "type": "module",
+   "scripts": {
+-    "dev": "next dev -p 3001",
++    "dev": "next dev -H 127.0.0.1 -p 3001",
+     "build": "next build",
+-    "start": "next start -p 3001"
++    "start": "next start -H 127.0.0.1 -p 3001"
+   },
+   "dependencies": {
+     "isomorphic-dompurify": "^4.10.0",
