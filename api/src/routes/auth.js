@@ -1,16 +1,25 @@
 import { Router } from "express";
 import { User } from "../models/index.js";
 import { verifyUserPassword, hashPassword } from "../auth/passwords.js";
-import { issueAccessToken } from "../auth/tokens.js";
+import {
+  issueAccessToken,
+  issueMfaToken,
+  verifyMfaToken,
+} from "../auth/tokens.js";
 import {
   issueRefreshSession,
   rotateRefreshToken,
   revokeRefreshFamilyByToken,
 } from "../auth/refresh.js";
+import { createTotpSetup, verifyTotpCode } from "../auth/mfa.js";
 import { requireAuth } from "../auth/requireAuth.js";
+import { loginLimiter, mfaLimiter } from "../security/rateLimit.js";
 import { config } from "../config.js";
 
 export const auth = Router();
+
+const MAX_FAILED_LOGINS = 10;
+const LOCKOUT_MS = 15 * 60 * 1000;
 
 function accessCookieOpts() {
   return {
@@ -39,31 +48,52 @@ function clearSessionCookies(res) {
   res.clearCookie("refreshToken", ref);
 }
 
-// POST /auth/login { username, password }
-auth.post("/login", async (req, res) => {
-  const { username, password } = req.body || {};
-  const user = await User.findOne({ username });
-  const check = await verifyUserPassword(user, password);
-
-  if (!check.valid) {
-    return res.status(401).json({ error: "invalid_credentials" });
-  }
-
-  // Прозора міграція зі старого SHA-256 або перехешування при підвищенні параметрів
-  if (check.needsMigration || check.needsRehash) {
-    const newHash = await hashPassword(password);
-    await User.updateMany(
-      { username: user.username },
-      { $set: { passwordHash: newHash, passwordSha256: null } },
-    );
-  }
-
+async function issueSessionResponse(res, user) {
   const accessToken = issueAccessToken(user);
   const { rawToken: refreshToken } = await issueRefreshSession(user.username);
-
   res.cookie("accessToken", accessToken, accessCookieOpts());
   res.cookie("refreshToken", refreshToken, refreshCookieOpts());
   return res.json({ ok: true, role: user.role, username: user.username });
+}
+
+// POST /auth/login { username, password }
+auth.post("/login", loginLimiter, async (req, res) => {
+  const { username, password } = req.body || {};
+  const user = await User.findOne({ username });
+
+  const now = new Date();
+  const isLocked = Boolean(user?.lockedUntil && new Date(user.lockedUntil) > now);
+
+  // Для заблокованого акаунта виконуємо фіктивну перевірку (user = null) для однакового часу й тіла відповіді
+  const check = await verifyUserPassword(isLocked ? null : user, password);
+
+  if (isLocked || !check.valid) {
+    if (user && !isLocked) {
+      const nextFails = (user.failedLogins || 0) + 1;
+      const update = { failedLogins: nextFails };
+      if (nextFails >= MAX_FAILED_LOGINS) {
+        update.lockedUntil = new Date(now.getTime() + LOCKOUT_MS);
+      }
+      await User.updateMany({ username: user.username }, { $set: update });
+    }
+    return res.status(401).json({ error: "invalid_credentials" });
+  }
+
+  // Скидання лічильника невдач і прозора міграція / перехешування пароля
+  const updates = { failedLogins: 0, lockedUntil: null };
+  if (check.needsMigration || check.needsRehash) {
+    updates.passwordHash = await hashPassword(password);
+    updates.passwordSha256 = null;
+  }
+  await User.updateMany({ username: user.username }, { $set: updates });
+
+  // Якщо ввімкнено TOTP MFA — видаємо лише проміжний короткоживучий токен без cookie сесії
+  if (user.mfaEnabled) {
+    const mfaToken = issueMfaToken(user);
+    return res.json({ mfaRequired: true, mfaToken });
+  }
+
+  return issueSessionResponse(res, user);
 });
 
 // POST /auth/refresh
@@ -101,7 +131,61 @@ auth.post("/logout", async (req, res) => {
   return res.json({ ok: true });
 });
 
-// GET /auth/me — лише службові поля без персональних даних (без fullName)
+// POST /auth/mfa/setup — генерація секрету TOTP та шифрування AES-256-GCM
+auth.post("/mfa/setup", requireAuth, async (req, res) => {
+  const user = await User.findOne({ username: req.user.username });
+  if (!user) return res.status(401).json({ error: "unauthorized" });
+  if (user.mfaEnabled) return res.status(409).json({ error: "mfa_already_enabled" });
+
+  const { encrypted, otpauthUri } = createTotpSetup(user.username);
+  await User.updateMany(
+    { username: user.username },
+    { $set: { totpSecret: encrypted, totpLastStep: null } },
+  );
+  return res.json({ otpauthUri });
+});
+
+// POST /auth/mfa/enable { code } — активація MFA після першого правильного коду
+auth.post("/mfa/enable", requireAuth, mfaLimiter, async (req, res) => {
+  const user = await User.findOne({ username: req.user.username });
+  if (!user || !user.totpSecret) return res.status(400).json({ error: "mfa_not_initialized" });
+  if (user.mfaEnabled) return res.status(409).json({ error: "mfa_already_enabled" });
+
+  const { valid, timeStep } = await verifyTotpCode(user.totpSecret, String(req.body?.code || ""), user.totpLastStep);
+  if (!valid) return res.status(401).json({ error: "invalid_mfa_code" });
+
+  await User.updateMany(
+    { username: user.username },
+    { $set: { mfaEnabled: true, totpLastStep: timeStep } },
+  );
+  return res.json({ ok: true, mfaEnabled: true });
+});
+
+// POST /auth/mfa/verify { mfaToken, code } — завершення входу другим фактором із захистом від повтору
+auth.post("/mfa/verify", mfaLimiter, async (req, res) => {
+  const { mfaToken, code } = req.body || {};
+  const payload = verifyMfaToken(mfaToken);
+  if (!payload || !payload.sub) {
+    return res.status(401).json({ error: "invalid_mfa_token" });
+  }
+  const user = await User.findOne({ username: String(payload.sub) });
+  if (!user || !user.mfaEnabled || !user.totpSecret) {
+    return res.status(401).json({ error: "invalid_mfa_token" });
+  }
+
+  const { valid, timeStep } = await verifyTotpCode(user.totpSecret, String(code || ""), user.totpLastStep);
+  if (!valid) {
+    return res.status(401).json({ error: "invalid_mfa_code" });
+  }
+
+  await User.updateMany(
+    { username: user.username },
+    { $set: { totpLastStep: timeStep } },
+  );
+  return issueSessionResponse(res, user);
+});
+
+// GET /auth/me — без персональних даних
 auth.get("/me", requireAuth, (req, res) => {
   res.json({
     user: {
