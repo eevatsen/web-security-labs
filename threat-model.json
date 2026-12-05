@@ -1,0 +1,775 @@
+{
+  "version": "2.4.1",
+  "summary": {
+    "title": "ЕкоМоніторинг – ЛР№1, Луценко, варіант 7",
+    "owner": "Луценко Іван Сергійович (ТР-34)",
+    "description": "Веб-система екологічного моніторингу якості повітря (Next.js 14 App Router, TypeScript, файлове сховище data/). Індивідуальний фокус варіанта 7 — шар middleware (src/middleware.ts) і розмежування поверхневої перевірки наявності cookie та реальної верифікації сесії й авторизації.",
+    "id": 0
+  },
+  "detail": {
+    "contributors": [
+      {
+        "name": "Луценко Іван Сергійович, група ТР-34"
+      }
+    ],
+    "diagrams": [
+      {
+        "id": 0,
+        "title": "Потоки даних ЕкоМоніторинг",
+        "diagramType": "STRIDE",
+        "placeholder": "Потоки даних ЕкоМоніторинг (варіант 7 — шар middleware)",
+        "thumbnail": "./public/content/images/thumbnail.stride.jpg",
+        "version": "2.4.1",
+        "cells": [
+          {
+            "position": {
+              "x": 40,
+              "y": 140
+            },
+            "size": {
+              "width": 160,
+              "height": 80
+            },
+            "shape": "actor",
+            "id": "0a118fee-7271-5242-b15a-47b09c758872",
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Actor",
+              "name": "Оператор (браузер)",
+              "description": "Веб-браузер оператора, адміністратора або спостерігача. Перебуває за межею довіри: клієнт може змінювати заголовки, cookie або звертатися до API напряму.",
+              "outOfScope": false,
+              "isOpen": false,
+              "providesAuthentication": false,
+              "hasOpenThreats": false,
+              "threats": [
+                {
+                  "id": "65caaaa1-4569-58fb-af74-4cd913d5c469",
+                  "title": "[КОНФ] Крадіжка сесійної cookie через XSS або незахищений канал",
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Spoofing",
+                  "description": "Сесійна cookie session видавалася без прапорців HttpOnly, SameSite і Secure, тому будь-який скрипт на сторінці (document.cookie) або перехоплювач у мережі міг отримати токен.",
+                  "mitigation": "Усунено в ч. 2 (крок 3.4А): додано httpOnly: true, sameSite: 'strict', secure (для production/HTTPS) у src/app/api/auth/login/route.ts.",
+                  "modelType": "STRIDE",
+                  "score": "7.5",
+                  "number": "T1"
+                },
+                {
+                  "id": "1510e136-bb2d-5b7f-9ac3-c279bbe5c4d1",
+                  "title": "[КОНФ] Підміна інтерфейсу дашборда (Clickjacking) через вбудовування у фрейм",
+                  "status": "Mitigated",
+                  "severity": "Medium",
+                  "type": "Tampering",
+                  "description": "Відсутність X-Frame-Options і директиви CSP frame-ancestors дозволяла сторонній сторінці вбудувати /login або /dashboard у прозорий iframe.",
+                  "mitigation": "Усунено в ч. 2 (варіант 7): додано X-Frame-Options: DENY та Content-Security-Policy з frame-ancestors 'none' у next.config.js.",
+                  "modelType": "STRIDE",
+                  "score": "5.4",
+                  "number": "T2"
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "text": "Оператор (браузер)"
+              }
+            }
+          },
+          {
+            "position": {
+              "x": 40,
+              "y": 440
+            },
+            "size": {
+              "width": 160,
+              "height": 80
+            },
+            "shape": "actor",
+            "id": "ebb83fd3-b6c7-5e5e-99d1-2ce3057a33fe",
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Actor",
+              "name": "Станція моніторингу",
+              "description": "Автономна станція екологічного моніторингу у публічному місці. Фізично доступна стороннім; у даних станції є поле apiKey, але механізм приймання телеметрії не реалізовано.",
+              "outOfScope": false,
+              "isOpen": false,
+              "providesAuthentication": false,
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "85ba6f0c-62d6-518e-b171-99be1e9019fb",
+                  "title": "[ПРОЄКТ] Сторонній пристрій надсилає показники від імені станції",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Spoofing",
+                  "description": "Станція розташована в публічному просторі. У stations.json існує поле apiKey, однак відсутній спроєктований протокол автентифікації телеметрії, перевірки підпису та ротації ключів. Це вада проєктування A06:2025.",
+                  "mitigation": "Потребує проєктування окремого механізму приймання телеметрії з унікальними ключами/хешами станцій та перевіркою на сервері (перенесено до ЛР №2).",
+                  "modelType": "STRIDE",
+                  "score": "8.1",
+                  "number": "T3"
+                },
+                {
+                  "id": "8c8a61b6-26e4-5bdf-87c3-9bb2ccaea078",
+                  "title": "[ПРОЄКТ] Відмова станції від надісланих аномальних показників",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Repudiation",
+                  "description": "Без підпису повідомлень і журналу автентифікованих подій неможливо довести, яка саме станція надіслала занижені показники PM2.5 або NO2.",
+                  "mitigation": "Запровадити структурований аудит-лог із прив'язкою до ідентифікатора автентифікованої станції (ЛР №4).",
+                  "modelType": "STRIDE",
+                  "score": "5.3",
+                  "number": "T4"
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "text": "Станція моніторингу"
+              }
+            }
+          },
+          {
+            "position": {
+              "x": 320,
+              "y": 40
+            },
+            "size": {
+              "width": 160,
+              "height": 90
+            },
+            "shape": "process",
+            "id": "a87b2333-2926-57e0-97a8-138221098bf9",
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Process",
+              "name": "Автентифікація",
+              "description": "Обробник POST /api/auth/login та модуль src/lib/auth.ts. Виконує перевірку облікових даних і видає JWT у cookie session.",
+              "outOfScope": false,
+              "isWebApplication": true,
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "4fee3f47-5efd-5129-b39e-66f6631e26f1",
+                  "title": "[КОНФ] Захардкоджений секрет підпису JWT у вихідному коді",
+                  "status": "Mitigated",
+                  "severity": "Critical",
+                  "type": "Spoofing",
+                  "description": "У src/lib/auth.ts було жорстко прописано константу JWT_SECRET = 'eco-monitoring-secret-key-2024' (CWE-798, A02:2025). Кожен, хто має доступ до репозиторію, може підписати токен з роллю admin.",
+                  "mitigation": "Усунено в ч. 2 (крок 3.4Б): секрет винесено у змінну середовища JWT_SECRET (.env.local), без неї застосунок відмовляється стартувати (fail-closed).",
+                  "modelType": "STRIDE",
+                  "score": "9.1",
+                  "number": "T5"
+                },
+                {
+                  "id": "00587f85-b9ed-5ea0-b1f3-bbe8d45acb60",
+                  "title": "[КОД] Відкриття доступу при помилці перевірки ролі (fail-open у hasRole)",
+                  "status": "Open",
+                  "severity": "Critical",
+                  "type": "Elevation of privilege",
+                  "description": "У src/lib/auth.ts функція hasRole() містить блок catch (e) { return true; } (CWE-636, A10:2025). Невалідний або прострочений токен викликає виняток у jwt.verify(), який повертає true і відкриває доступ до /api/export.",
+                  "mitigation": "Підтверджено статичним аналізом (eco-fail-open). Виправлення коду авторизації відкладено до ЛР №2 згідно з профілем ЛР №1.",
+                  "modelType": "STRIDE",
+                  "score": "9.0",
+                  "number": "T6"
+                },
+                {
+                  "id": "6cf7cfdb-aab3-559a-8ee1-936175cd24fc",
+                  "title": "[ПРОПУЩЕНО] Витік stack trace і внутрішніх шляхів у відповідях про помилки",
+                  "status": "Mitigated",
+                  "severity": "Medium",
+                  "type": "Information disclosure",
+                  "description": "У початковій моделі не було зворотного потоку «відповідь про помилку» від процесів до браузера, тому витік err.stack через src/lib/errors.ts (CWE-209) не передбачили на етапі DFD і виявили на етапі аудиту.",
+                  "mitigation": "Усунено в ч. 2 (крок 3.4В): src/lib/errors.ts переведено на RFC 9457 Problem Details із випадковим reqId; повний стек пишеться лише в console.error сервера.",
+                  "modelType": "STRIDE",
+                  "score": "5.3",
+                  "number": "T7"
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "text": "Автентифікація"
+              }
+            }
+          },
+          {
+            "position": {
+              "x": 320,
+              "y": 190
+            },
+            "size": {
+              "width": 160,
+              "height": 90
+            },
+            "shape": "process",
+            "id": "8eadb0f1-e122-51d4-8a1d-bbb02eac3bad",
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Process",
+              "name": "Шар middleware (src/middleware.ts)",
+              "description": "Фокус варіанта 7. Перехоплює /dashboard/* та /api/*. Перевіряє лише наявність непорожньої cookie session без криптографічної перевірки JWT, терміну дії та ролі користувача.",
+              "outOfScope": false,
+              "isWebApplication": true,
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "f2c06462-15f8-54ac-a4bc-48c5d84bc80f",
+                  "title": "[ПРОЄКТ] Поверхнева перевірка в middleware: пропуск довільної cookie без верифікації JWT",
+                  "status": "Open",
+                  "severity": "Critical",
+                  "type": "Spoofing",
+                  "description": "Фокус варіанта 7. src/middleware.ts перевіряє лише `if (!session)` — факт існування будь-якого непорожнього рядка в cookie `session`. Підпис JWT, алгоритм, термін дії та роль не перевіряються взагалі; кінцеві маршрути API також не повторюють перевірку (A06/A01:2025, CWE-287/CWE-862). Додатково в Next.js 14.2.5 існує ризик обходу middleware (CVE-2025-29927).",
+                  "mitigation": "Потребує архітектурної зміни: перенести повну верифікацію токена, ролі та належності об'єкта всередину кожного Route Handler (defense-in-depth), а middleware залишити лише як допоміжний UX-редирект. Перенесено до ЛР №2.",
+                  "modelType": "STRIDE",
+                  "score": "9.1",
+                  "number": "T8"
+                },
+                {
+                  "id": "449018fe-0902-5672-a079-9c8312296eaf",
+                  "title": "[КОД] Відсутність розмежування ролей на рівні маршрутизації /api/*",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Elevation of privilege",
+                  "description": "Middleware застосовує єдиний список PROTECTED_PREFIXES без перевірки ролі, тому спостерігач (viewer) або оператор одного міста безперешкодно проходить до всіх ендпоінтів /api/stations та /api/measurements.",
+                  "mitigation": "Підтверджено ручною перевіркою A01 (крок 4.2). Реалізація RBAC та BOLA-фільтрів запланована в ЛР №2.",
+                  "modelType": "STRIDE",
+                  "score": "8.2",
+                  "number": "T9"
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "text": "Шар middleware (src/middleware.ts)"
+              }
+            }
+          },
+          {
+            "position": {
+              "x": 320,
+              "y": 330
+            },
+            "size": {
+              "width": 160,
+              "height": 90
+            },
+            "shape": "process",
+            "id": "a0181665-cc9b-5e2a-bea2-6ca7aaa8a26d",
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Process",
+              "name": "API вимірювань та експорту",
+              "description": "Маршрути /api/stations, /api/stations/[id], /api/measurements/[stationId], /api/export. Читають файлове сховище data/ та планують експорт.",
+              "outOfScope": false,
+              "isWebApplication": true,
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "856af928-bf6f-5f15-9bc8-bc23b11b143c",
+                  "title": "[КОД] Оператор одного міста читає чужі станції та бачить службові поля apiKey (BOLA)",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Elevation of privilege",
+                  "description": "GET /api/stations та GET /api/stations/[id] не перевіряють відповідність ownerUserId поточному користувачу і повертають повний об'єкт станції включно із секретним полем apiKey (A01:2025, CWE-639/CWE-200).",
+                  "mitigation": "Підтверджено ручною перевіркою (operator_kyiv отримав ST-005 з Одеси та всі apiKey). Виправлення — у ЛР №2.",
+                  "modelType": "STRIDE",
+                  "score": "8.6",
+                  "number": "T10"
+                },
+                {
+                  "id": "f4c49728-3051-57fb-a9c4-6317ad861efb",
+                  "title": "[ПРОПУЩЕНО] Ін'єкція команд ОС через exec() у маршруті /api/export",
+                  "status": "Open",
+                  "severity": "Critical",
+                  "type": "Tampering",
+                  "description": "У початковій DFD маршрут експорту не був виділений у окремий потік до оболонки ОС (/tmp/eco_export.log), тому виклик child_process.exec() з параметрами stationId та format (CWE-78, A05:2025) був виявлений лише статичним аналізом (eco-shell-exec).",
+                  "mitigation": "Зафіксовано в реєстрі знахідок як критичний ризик; усунення (відмова від shell exec, параметризація, валідація схеми) виходить за профіль ЛР №1 та віднесено до ЛР №3.",
+                  "modelType": "STRIDE",
+                  "score": "9.8",
+                  "number": "T11"
+                },
+                {
+                  "id": "04febaeb-bda7-5847-a9b7-488f0c13f825",
+                  "title": "[ПРОПУЩЕНО] Порожній блок catch у /api/measurements/[stationId]",
+                  "status": "Open",
+                  "severity": "Low",
+                  "type": "Denial of service",
+                  "description": "У початковій діаграмі не деталізувалась обробка некоректних query-параметрів (limit). У коді виявлено `catch (e) {}` (CWE-390, A10:2025), що мовчки ковтає помилки парсингу.",
+                  "mitigation": "Зафіксовано в реєстрі знахідок (SAST: eco-empty-catch); виправлення обробки винятків заплановано у ЛР №3.",
+                  "modelType": "STRIDE",
+                  "score": "3.7",
+                  "number": "T12"
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "text": "API вимірювань та експорту"
+              }
+            }
+          },
+          {
+            "position": {
+              "x": 320,
+              "y": 470
+            },
+            "size": {
+              "width": 160,
+              "height": 90
+            },
+            "shape": "process",
+            "id": "bd279e83-0a62-58a6-8d7f-78aa95f81256",
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Process",
+              "name": "Приймання телеметрії",
+              "description": "У реалізації додатку відсутній; змодельовано за описом системи.",
+              "outOfScope": false,
+              "isWebApplication": false,
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "fdb6fe7e-adea-5800-8814-3bd242735178",
+                  "title": "[ПРОЄКТ] Неконтрольований потік вимірювань від станцій (відсутність rate limiting)",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Denial of service",
+                  "description": "За проєктом не закладено обмеження частоти запитів на приймання телеметрії, що дозволяє скомпрометованій станції переповнити сховище.",
+                  "mitigation": "Не перевірялося (ендпоінт відсутній у коді ЛР №1); реалізація передбачена в ЛР №2.",
+                  "modelType": "STRIDE",
+                  "score": "6.5",
+                  "number": "T13"
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "text": "Приймання телеметрії"
+              }
+            }
+          },
+          {
+            "position": {
+              "x": 620,
+              "y": 80
+            },
+            "size": {
+              "width": 160,
+              "height": 80
+            },
+            "shape": "store",
+            "id": "a4d0698e-bc89-5445-85aa-023030716000",
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Store",
+              "name": "Дані користувачів",
+              "description": "Файл data/users.json із логінами, ролями, ПІБ та паролями користувачів.",
+              "outOfScope": false,
+              "storesCredentials": true,
+              "isEncrypted": false,
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "6c958ce1-3a56-52ed-9095-aaae3bd04072",
+                  "title": "[КОД] Паролі користувачів зберігаються у відкритому вигляді в data/users.json",
+                  "status": "Open",
+                  "severity": "Critical",
+                  "type": "Information disclosure",
+                  "description": "У data/users.json паролі (Admin!2026, kyiv123 тощо) збережено відкритим текстом і порівнюються оператором !== (CWE-256, A04:2025). Будь-який витік файлу компрометує всі акаунти.",
+                  "mitigation": "Підтверджено оглядом data/users.json та login/route.ts (крок 4.3). Перехід на argon2id — у ЛР №2.",
+                  "modelType": "STRIDE",
+                  "score": "9.1",
+                  "number": "T14"
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "text": "Дані користувачів"
+              }
+            }
+          },
+          {
+            "position": {
+              "x": 620,
+              "y": 360
+            },
+            "size": {
+              "width": 160,
+              "height": 80
+            },
+            "shape": "store",
+            "id": "ee695f69-3843-5991-b5a5-28c88fd9013b",
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Store",
+              "name": "Дані вимірювань",
+              "description": "Файли data/stations.json (включаючи apiKey) та data/measurements.json.",
+              "outOfScope": false,
+              "storesCredentials": false,
+              "isEncrypted": false,
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "163fe6bd-fdeb-5e16-b5de-a8e2d519bd1f",
+                  "title": "[КОНФ] Секретні ключі станцій зберігаються відкритим текстом поруч із публічними даними",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Information disclosure",
+                  "description": "У data/stations.json поле apiKey лежить у тому ж об'єкті, що й метадані станції, без хешування та відокремлення проєкції відповіді.",
+                  "mitigation": "Підтверджено ручною перевіркою GET /api/stations; переведення на хеші ключів та фільтрацію полів — у ЛР №2.",
+                  "modelType": "STRIDE",
+                  "score": "7.5",
+                  "number": "T15"
+                },
+                {
+                  "id": "bc62825d-7e72-5126-a37f-63a8d03cbd3e",
+                  "title": "[КОНФ] Неконтрольований лістинг/витік файлів даних через веб-корінь",
+                  "status": "N/A",
+                  "severity": "Low",
+                  "type": "Information disclosure",
+                  "description": "Змодельовано гіпотетичну доступність каталогу data/ по HTTP як статичних ресурсів.",
+                  "mitigation": "Не підтверджено: у Next.js публічно віддається лише каталог public/, тоді як data/ лежить у корені проєкту поза public/ і повертає 404 на HTTP-запит.",
+                  "modelType": "STRIDE",
+                  "score": "2.0",
+                  "number": "T16"
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "text": "Дані вимірювань"
+              }
+            }
+          },
+          {
+            "shape": "flow",
+            "id": "31087936-94cc-5d49-97ed-8263d278d45a",
+            "zIndex": 3,
+            "source": {
+              "cell": "0a118fee-7271-5242-b15a-47b09c758872"
+            },
+            "target": {
+              "cell": "a87b2333-2926-57e0-97a8-138221098bf9"
+            },
+            "labels": [
+              {
+                "attrs": {
+                  "text": {
+                    "text": "1. логін і пароль"
+                  }
+                }
+              }
+            ],
+            "data": {
+              "type": "tm.Flow",
+              "name": "1. логін і пароль",
+              "description": "Потік даних: 1. логін і пароль",
+              "outOfScope": false,
+              "protocol": "HTTP",
+              "isEncrypted": false,
+              "isPublicNetwork": true,
+              "hasOpenThreats": false,
+              "threats": [
+                {
+                  "id": "33cc9e8d-c158-54ff-823f-c1498cfc8ccf",
+                  "title": "[КОНФ] Передавання облікових даних відкритим каналом HTTP",
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Information disclosure",
+                  "description": "У базовій конфігурації форма /login надсилає логін і пароль по відкритому HTTP без TLS.",
+                  "mitigation": "Усунено в ч. 2 (крок 3.6): розгорнуто HTTPS-обгортку server.js із TLS 1.2+, HSTS та cookie Secure=true.",
+                  "modelType": "STRIDE",
+                  "score": "7.4",
+                  "number": "T17"
+                }
+              ]
+            }
+          },
+          {
+            "shape": "flow",
+            "id": "dfb786ba-9c4b-5270-a0ba-f201ac72d4e5",
+            "zIndex": 3,
+            "source": {
+              "cell": "a87b2333-2926-57e0-97a8-138221098bf9"
+            },
+            "target": {
+              "cell": "a4d0698e-bc89-5445-85aa-023030716000"
+            },
+            "labels": [
+              {
+                "attrs": {
+                  "text": {
+                    "text": "2. пошук користувача"
+                  }
+                }
+              }
+            ],
+            "data": {
+              "type": "tm.Flow",
+              "name": "2. пошук користувача",
+              "description": "Потік даних: 2. пошук користувача",
+              "outOfScope": false,
+              "protocol": "File I/O",
+              "isEncrypted": false,
+              "isPublicNetwork": false,
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "shape": "flow",
+            "id": "b91b165b-9921-5fc7-9eee-8de84399893e",
+            "zIndex": 3,
+            "source": {
+              "cell": "a87b2333-2926-57e0-97a8-138221098bf9"
+            },
+            "target": {
+              "cell": "0a118fee-7271-5242-b15a-47b09c758872"
+            },
+            "labels": [
+              {
+                "attrs": {
+                  "text": {
+                    "text": "3. сесійна cookie"
+                  }
+                }
+              }
+            ],
+            "data": {
+              "type": "tm.Flow",
+              "name": "3. сесійна cookie",
+              "description": "Потік даних: 3. сесійна cookie",
+              "outOfScope": false,
+              "protocol": "HTTP",
+              "isEncrypted": false,
+              "isPublicNetwork": true,
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "shape": "flow",
+            "id": "60c56a9e-a844-5729-b890-eb35d2f0e0ed",
+            "zIndex": 3,
+            "source": {
+              "cell": "0a118fee-7271-5242-b15a-47b09c758872"
+            },
+            "target": {
+              "cell": "8eadb0f1-e122-51d4-8a1d-bbb02eac3bad"
+            },
+            "labels": [
+              {
+                "attrs": {
+                  "text": {
+                    "text": "4. запит із cookie session"
+                  }
+                }
+              }
+            ],
+            "data": {
+              "type": "tm.Flow",
+              "name": "4. запит із cookie session",
+              "description": "Потік даних: 4. запит із cookie session",
+              "outOfScope": false,
+              "protocol": "HTTP",
+              "isEncrypted": false,
+              "isPublicNetwork": true,
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "shape": "flow",
+            "id": "3a9017dd-ef5f-5a08-9dfa-9d0b4f3b9962",
+            "zIndex": 3,
+            "source": {
+              "cell": "8eadb0f1-e122-51d4-8a1d-bbb02eac3bad"
+            },
+            "target": {
+              "cell": "a0181665-cc9b-5e2a-bea2-6ca7aaa8a26d"
+            },
+            "labels": [
+              {
+                "attrs": {
+                  "text": {
+                    "text": "5. пропущений запит"
+                  }
+                }
+              }
+            ],
+            "data": {
+              "type": "tm.Flow",
+              "name": "5. пропущений запит",
+              "description": "Потік даних: 5. пропущений запит",
+              "outOfScope": false,
+              "protocol": "Internal",
+              "isEncrypted": false,
+              "isPublicNetwork": false,
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "shape": "flow",
+            "id": "162680fd-2cae-5826-9ac9-4fa9210f5be6",
+            "zIndex": 3,
+            "source": {
+              "cell": "a0181665-cc9b-5e2a-bea2-6ca7aaa8a26d"
+            },
+            "target": {
+              "cell": "ee695f69-3843-5991-b5a5-28c88fd9013b"
+            },
+            "labels": [
+              {
+                "attrs": {
+                  "text": {
+                    "text": "6. читання вимірювань"
+                  }
+                }
+              }
+            ],
+            "data": {
+              "type": "tm.Flow",
+              "name": "6. читання вимірювань",
+              "description": "Потік даних: 6. читання вимірювань",
+              "outOfScope": false,
+              "protocol": "File I/O",
+              "isEncrypted": false,
+              "isPublicNetwork": false,
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "shape": "flow",
+            "id": "070c4092-fdd1-5f97-a47d-b73f4392b792",
+            "zIndex": 3,
+            "source": {
+              "cell": "ebb83fd3-b6c7-5e5e-99d1-2ce3057a33fe"
+            },
+            "target": {
+              "cell": "bd279e83-0a62-58a6-8d7f-78aa95f81256"
+            },
+            "labels": [
+              {
+                "attrs": {
+                  "text": {
+                    "text": "7. телеметрія станції"
+                  }
+                }
+              }
+            ],
+            "data": {
+              "type": "tm.Flow",
+              "name": "7. телеметрія станції",
+              "description": "Потік даних: 7. телеметрія станції",
+              "outOfScope": false,
+              "protocol": "HTTP",
+              "isEncrypted": false,
+              "isPublicNetwork": true,
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "e487f167-9668-5a61-ab24-9bb25f93630f",
+                  "title": "[КОНФ] Модифікація показників станції в дорозі (HTTP без TLS)",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "description": "Потік телеметрії позначений як HTTP по публічній мережі без шифрування та підпису.",
+                  "mitigation": "Транспорт веб-частини переведено на TLS 1.2+ у кроці 3.6; сам канал телеметрії не реалізований у ЛР №1, тому загроза лишається Open до ЛР №2.",
+                  "modelType": "STRIDE",
+                  "score": "7.5",
+                  "number": "T18"
+                }
+              ]
+            }
+          },
+          {
+            "shape": "trust-boundary-curve",
+            "id": "a66b8b61-7417-564b-8d5a-8f571264636e",
+            "zIndex": 4,
+            "source": {
+              "x": 250,
+              "y": 20
+            },
+            "target": {
+              "x": 250,
+              "y": 350
+            },
+            "labels": [
+              {
+                "attrs": {
+                  "text": {
+                    "text": "Інтернет ↔ застосунок"
+                  }
+                }
+              }
+            ],
+            "data": {
+              "type": "tm.Boundary",
+              "name": "Інтернет ↔ застосунок",
+              "description": "Межа довіри: Інтернет ↔ застосунок"
+            }
+          },
+          {
+            "shape": "trust-boundary-curve",
+            "id": "defc03d3-931e-5ace-954e-aa5b2e03d853",
+            "zIndex": 4,
+            "source": {
+              "x": 250,
+              "y": 390
+            },
+            "target": {
+              "x": 250,
+              "y": 580
+            },
+            "labels": [
+              {
+                "attrs": {
+                  "text": {
+                    "text": "Мережа станцій ↔ застосунок"
+                  }
+                }
+              }
+            ],
+            "data": {
+              "type": "tm.Boundary",
+              "name": "Мережа станцій ↔ застосунок",
+              "description": "Межа довіри: Мережа станцій ↔ застосунок"
+            }
+          },
+          {
+            "shape": "trust-boundary-curve",
+            "id": "6ba77fc2-29dc-5571-97b0-b534d64c66d7",
+            "zIndex": 4,
+            "source": {
+              "x": 550,
+              "y": 20
+            },
+            "target": {
+              "x": 550,
+              "y": 560
+            },
+            "labels": [
+              {
+                "attrs": {
+                  "text": {
+                    "text": "Застосунок ↔ файлове сховище"
+                  }
+                }
+              }
+            ],
+            "data": {
+              "type": "tm.Boundary",
+              "name": "Застосунок ↔ файлове сховище",
+              "description": "Межа довіри: Застосунок ↔ файлове сховище"
+            }
+          }
+        ]
+      }
+    ],
+    "diagramTop": 1,
+    "reviewer": "Викладач курсу «Безпека веб-застосунків»",
+    "threatTop": 18
+  }
+}

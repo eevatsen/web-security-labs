@@ -1,0 +1,43 @@
+rules:
+  - id: eco-hardcoded-secret
+    languages: [typescript]
+    severity: ERROR
+    message: "Секрет захардкоджено в коді."
+    metadata: { cwe: "CWE-798", owasp: "A02:2025" }
+    pattern-regex: 'const\s+\w*(?i:SECRET|API_?KEY|TOKEN|PASSWORD)\w*\s*=\s*"[^"]{8,}"'
+
+  - id: eco-cookie-flags
+    languages: [typescript]
+    severity: WARNING
+    message: "Перевірте прапорці cookie: httpOnly, secure, sameSite."
+    metadata: { cwe: "CWE-1004", owasp: "A02:2025" }
+    pattern: $RES.cookies.set(...)
+
+  - id: eco-stack-in-response
+    languages: [typescript]
+    severity: WARNING
+    message: "err.stack потрапляє у відповідь клієнту."
+    metadata: { cwe: "CWE-209", owasp: "A02:2025" }
+    pattern: $E.stack
+
+  - id: eco-fail-open
+    languages: [typescript]
+    severity: ERROR
+    message: "catch повертає true – відмова відкриває доступ."
+    metadata: { cwe: "CWE-636", owasp: "A10:2025" }
+    pattern: |
+      try { ... } catch ($E) { return true; }
+
+  - id: eco-empty-catch
+    languages: [typescript]
+    severity: WARNING
+    message: "Порожній catch: помилка ковтається мовчки."
+    metadata: { cwe: "CWE-390", owasp: "A10:2025" }
+    pattern: "catch ($E) {}"
+
+  - id: eco-shell-exec
+    languages: [typescript]
+    severity: ERROR
+    message: "exec() з рядком, побудованим із вхідних даних."
+    metadata: { cwe: "CWE-78", owasp: "A05:2025" }
+    pattern: exec(...)

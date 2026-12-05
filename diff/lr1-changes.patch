@@ -1,0 +1,133 @@
+diff --git "a/F:\\uni\\\320\272\321\203\321\200\321\201_4\\\320\221\320\265\320\267\320\277\320\265\320\272\320\260 \320\262\320\265\320\261-\320\267\320\260\321\201\321\202\320\276\321\201\321\203\320\275\320\272\321\226\320\262\\4web-security\\eco-monitoring-lr1\\next.config.js" "b/F:\\uni\\\320\272\321\203\321\200\321\201_4\\\320\221\320\265\320\267\320\277\320\265\320\272\320\260 \320\262\320\265\320\261-\320\267\320\260\321\201\321\202\320\276\321\201\321\203\320\275\320\272\321\226\320\262\\\320\273\321\2001\\eco-monitoring-work\\next.config.js"
+index 91ef62f..3440f54 100644
+--- "a/F:\\uni\\\320\272\321\203\321\200\321\201_4\\\320\221\320\265\320\267\320\277\320\265\320\272\320\260 \320\262\320\265\320\261-\320\267\320\260\321\201\321\202\320\276\321\201\321\203\320\275\320\272\321\226\320\262\\4web-security\\eco-monitoring-lr1\\next.config.js"	
++++ "b/F:\\uni\\\320\272\321\203\321\200\321\201_4\\\320\221\320\265\320\267\320\277\320\265\320\272\320\260 \320\262\320\265\320\261-\320\267\320\260\321\201\321\202\320\276\321\201\321\203\320\275\320\272\321\226\320\262\\\320\273\321\2001\\eco-monitoring-work\\next.config.js"	
+@@ -1,6 +1,38 @@
+ /** @type {import('next').NextConfig} */
++const securityHeaders = [
++  { key: "X-Content-Type-Options", value: "nosniff" },
++  { key: "X-Frame-Options", value: "DENY" },
++  { key: "Referrer-Policy", value: "no-referrer" },
++  {
++    key: "Permissions-Policy",
++    value: "camera=(), microphone=(), geolocation=()",
++  },
++  {
++    key: "Strict-Transport-Security",
++    value: "max-age=31536000; includeSubDomains",
++  },
++  {
++    key: "Content-Security-Policy",
++    value: [
++      "default-src 'self'",
++      "script-src 'self' 'unsafe-inline'",
++      "style-src 'self' 'unsafe-inline'",
++      "img-src 'self' data:",
++      "connect-src 'self'",
++      "frame-ancestors 'none'",
++      "base-uri 'none'",
++      "form-action 'self'",
++      "object-src 'none'",
++    ].join("; "),
++  },
++];
++
+ const nextConfig = {
+   reactStrictMode: true,
++  poweredByHeader: false,
++  async headers() {
++    return [{ source: "/:path*", headers: securityHeaders }];
++  },
+ };
+ 
+ module.exports = nextConfig;
+
+diff --git "a/F:\\uni\\\320\272\321\203\321\200\321\201_4\\\320\221\320\265\320\267\320\277\320\265\320\272\320\260 \320\262\320\265\320\261-\320\267\320\260\321\201\321\202\320\276\321\201\321\203\320\275\320\272\321\226\320\262\\4web-security\\eco-monitoring-lr1\\src\\app\\api\\auth\\login\\route.ts" "b/F:\\uni\\\320\272\321\203\321\200\321\201_4\\\320\221\320\265\320\267\320\277\320\265\320\272\320\260 \320\262\320\265\320\261-\320\267\320\260\321\201\321\202\320\276\321\201\321\203\320\275\320\272\321\226\320\262\\\320\273\321\2001\\eco-monitoring-work\\src\\app\\api\\auth\\login\\route.ts"
+index 771df12..09b7ef1 100644
+--- "a/F:\\uni\\\320\272\321\203\321\200\321\201_4\\\320\221\320\265\320\267\320\277\320\265\320\272\320\260 \320\262\320\265\320\261-\320\267\320\260\321\201\321\202\320\276\321\201\321\203\320\275\320\272\321\226\320\262\\4web-security\\eco-monitoring-lr1\\src\\app\\api\\auth\\login\\route.ts"	
++++ "b/F:\\uni\\\320\272\321\203\321\200\321\201_4\\\320\221\320\265\320\267\320\277\320\265\320\272\320\260 \320\262\320\265\320\261-\320\267\320\260\321\201\321\202\320\276\321\201\321\203\320\275\320\272\321\226\320\262\\\320\273\321\2001\\eco-monitoring-work\\src\\app\\api\\auth\\login\\route.ts"	
+@@ -23,7 +23,12 @@ export async function POST(req: NextRequest) {
+       ok: true,
+       user: { id: user.id, username: user.username, role: user.role, fullName: user.fullName },
+     });
+-    res.cookies.set("session", token, { path: "/" });
++    res.cookies.set("session", token, {
++      path: "/",
++      httpOnly: true,
++      sameSite: "strict",
++      secure: process.env.NODE_ENV === "production",
++    });
+     return res;
+   } catch (e) {
+     return errorResponse(e);
+
+diff --git "a/F:\\uni\\\320\272\321\203\321\200\321\201_4\\\320\221\320\265\320\267\320\277\320\265\320\272\320\260 \320\262\320\265\320\261-\320\267\320\260\321\201\321\202\320\276\321\201\321\203\320\275\320\272\321\226\320\262\\4web-security\\eco-monitoring-lr1\\src\\lib\\auth.ts" "b/F:\\uni\\\320\272\321\203\321\200\321\201_4\\\320\221\320\265\320\267\320\277\320\265\320\272\320\260 \320\262\320\265\320\261-\320\267\320\260\321\201\321\202\320\276\321\201\321\203\320\275\320\272\321\226\320\262\\\320\273\321\2001\\eco-monitoring-work\\src\\lib\\auth.ts"
+index 523252e..b65e05e 100644
+--- "a/F:\\uni\\\320\272\321\203\321\200\321\201_4\\\320\221\320\265\320\267\320\277\320\265\320\272\320\260 \320\262\320\265\320\261-\320\267\320\260\321\201\321\202\320\276\321\201\321\203\320\275\320\272\321\226\320\262\\4web-security\\eco-monitoring-lr1\\src\\lib\\auth.ts"	
++++ "b/F:\\uni\\\320\272\321\203\321\200\321\201_4\\\320\221\320\265\320\267\320\277\320\265\320\272\320\260 \320\262\320\265\320\261-\320\267\320\260\321\201\321\202\320\276\321\201\321\203\320\275\320\272\321\226\320\262\\\320\273\321\2001\\eco-monitoring-work\\src\\lib\\auth.ts"	
+@@ -1,6 +1,12 @@
+ import jwt from "jsonwebtoken";
+ 
+-const JWT_SECRET = "eco-monitoring-secret-key-2024";
++function getJwtSecret(): string {
++  const secret = process.env.JWT_SECRET;
++  if (!secret) {
++    throw new Error("JWT_SECRET is not configured");
++  }
++  return secret;
++}
+ 
+ export interface TokenPayload {
+   sub: string;
+@@ -9,16 +15,16 @@ export interface TokenPayload {
+ }
+ 
+ export function signToken(payload: TokenPayload): string {
+-  return jwt.sign(payload, JWT_SECRET, { expiresIn: "7d" });
++  return jwt.sign(payload, getJwtSecret(), { expiresIn: "7d" });
+ }
+ 
+ export function verifyToken(token: string): TokenPayload {
+-  return jwt.verify(token, JWT_SECRET) as TokenPayload;
++  return jwt.verify(token, getJwtSecret()) as TokenPayload;
+ }
+ 
+ export function decodeToken(token: string): TokenPayload | null {
+   try {
+-    return jwt.verify(token, JWT_SECRET) as TokenPayload;
++    return jwt.verify(token, getJwtSecret()) as TokenPayload;
+   } catch (e) {
+     return null;
+   }
+@@ -26,7 +32,7 @@ export function decodeToken(token: string): TokenPayload | null {
+ 
+ export function hasRole(token: string, allowed: string[]): boolean {
+   try {
+-    const payload = jwt.verify(token, JWT_SECRET) as TokenPayload;
++    const payload = jwt.verify(token, getJwtSecret()) as TokenPayload;
+     return allowed.includes(payload.role);
+   } catch (e) {
+     return true;
+
+diff --git "a/F:\\uni\\\320\272\321\203\321\200\321\201_4\\\320\221\320\265\320\267\320\277\320\265\320\272\320\260 \320\262\320\265\320\261-\320\267\320\260\321\201\321\202\320\276\321\201\321\203\320\275\320\272\321\226\320\262\\4web-security\\eco-monitoring-lr1\\src\\lib\\errors.ts" "b/F:\\uni\\\320\272\321\203\321\200\321\201_4\\\320\221\320\265\320\267\320\277\320\265\320\272\320\260 \320\262\320\265\320\261-\320\267\320\260\321\201\321\202\320\276\321\201\321\203\320\275\320\272\321\226\320\262\\\320\273\321\2001\\eco-monitoring-work\\src\\lib\\errors.ts"
+index 788ae6e..bebd4f3 100644
+--- "a/F:\\uni\\\320\272\321\203\321\200\321\201_4\\\320\221\320\265\320\267\320\277\320\265\320\272\320\260 \320\262\320\265\320\261-\320\267\320\260\321\201\321\202\320\276\321\201\321\203\320\275\320\272\321\226\320\262\\4web-security\\eco-monitoring-lr1\\src\\lib\\errors.ts"	
++++ "b/F:\\uni\\\320\272\321\203\321\200\321\201_4\\\320\221\320\265\320\267\320\277\320\265\320\272\320\260 \320\262\320\265\320\261-\320\267\320\260\321\201\321\202\320\276\321\201\321\203\320\275\320\272\321\226\320\262\\\320\273\321\2001\\eco-monitoring-work\\src\\lib\\errors.ts"	
+@@ -1,13 +1,12 @@
+ import { NextResponse } from "next/server";
++import crypto from "node:crypto";
+ 
+ export function errorResponse(e: unknown, status = 500) {
+   const err = e as Error;
++  const reqId = crypto.randomUUID();
++  console.error(`[${reqId}]`, err.name, err.message, err.stack);
+   return NextResponse.json(
+-    {
+-      error: err.message,
+-      stack: err.stack,
+-      type: err.name,
+-    },
++    { type: "about:blank", title: "Request failed", status, reqId },
+     { status }
+   );
+ }

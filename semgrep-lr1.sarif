@@ -1,0 +1,244 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "Semgrep-compatible local YAML rule scanner (lr1-rules.yaml)",
+          "version": "1.0.0",
+          "rules": [
+            {
+              "id": "eco-hardcoded-secret",
+              "shortDescription": {
+                "text": "Секрет захардкоджено в коді."
+              },
+              "properties": {
+                "cwe": "CWE-798",
+                "owasp": "A02:2025"
+              }
+            },
+            {
+              "id": "eco-cookie-flags",
+              "shortDescription": {
+                "text": "Перевірте прапорці cookie: httpOnly, secure, sameSite."
+              },
+              "properties": {
+                "cwe": "CWE-1004",
+                "owasp": "A02:2025"
+              }
+            },
+            {
+              "id": "eco-stack-in-response",
+              "shortDescription": {
+                "text": "err.stack потрапляє у відповідь клієнту."
+              },
+              "properties": {
+                "cwe": "CWE-209",
+                "owasp": "A02:2025"
+              }
+            },
+            {
+              "id": "eco-fail-open",
+              "shortDescription": {
+                "text": "catch повертає true – відмова відкриває доступ."
+              },
+              "properties": {
+                "cwe": "CWE-636",
+                "owasp": "A10:2025"
+              }
+            },
+            {
+              "id": "eco-empty-catch",
+              "shortDescription": {
+                "text": "Порожній catch: помилка ковтається мовчки."
+              },
+              "properties": {
+                "cwe": "CWE-390",
+                "owasp": "A10:2025"
+              }
+            },
+            {
+              "id": "eco-shell-exec",
+              "shortDescription": {
+                "text": "exec() з рядком, побудованим із вхідних даних."
+              },
+              "properties": {
+                "cwe": "CWE-78",
+                "owasp": "A05:2025"
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "eco-cookie-flags",
+          "level": "warning",
+          "message": {
+            "text": "Перевірте прапорці cookie: httpOnly, secure, sameSite."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/app/api/auth/login/route.ts"
+                },
+                "region": {
+                  "startLine": 26,
+                  "snippet": {
+                    "text": "res.cookies.set(\"session\", token, { path: \"/\" });"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "cwe": "CWE-1004",
+            "owasp": "A02:2025"
+          }
+        },
+        {
+          "ruleId": "eco-shell-exec",
+          "level": "error",
+          "message": {
+            "text": "exec() з рядком, побудованим із вхідних даних."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/app/api/export/route.ts"
+                },
+                "region": {
+                  "startLine": 19,
+                  "snippet": {
+                    "text": "exec(cmd, (error, stdout, stderr) => {"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "cwe": "CWE-78",
+            "owasp": "A05:2025"
+          }
+        },
+        {
+          "ruleId": "eco-empty-catch",
+          "level": "warning",
+          "message": {
+            "text": "Порожній catch: помилка ковтається мовчки."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/app/api/measurements/[stationId]/route.ts"
+                },
+                "region": {
+                  "startLine": 14,
+                  "snippet": {
+                    "text": "} catch (e) {}"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "cwe": "CWE-390",
+            "owasp": "A10:2025"
+          }
+        },
+        {
+          "ruleId": "eco-hardcoded-secret",
+          "level": "error",
+          "message": {
+            "text": "Секрет захардкоджено в коді."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/lib/auth.ts"
+                },
+                "region": {
+                  "startLine": 3,
+                  "snippet": {
+                    "text": "const JWT_SECRET = \"eco-monitoring-secret-key-2024\";"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "cwe": "CWE-798",
+            "owasp": "A02:2025"
+          }
+        },
+        {
+          "ruleId": "eco-fail-open",
+          "level": "error",
+          "message": {
+            "text": "catch повертає true – відмова відкриває доступ."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/lib/auth.ts"
+                },
+                "region": {
+                  "startLine": 31,
+                  "snippet": {
+                    "text": "} catch (e) {"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "cwe": "CWE-636",
+            "owasp": "A10:2025"
+          }
+        },
+        {
+          "ruleId": "eco-stack-in-response",
+          "level": "warning",
+          "message": {
+            "text": "err.stack потрапляє у відповідь клієнту."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/lib/errors.ts"
+                },
+                "region": {
+                  "startLine": 8,
+                  "snippet": {
+                    "text": "stack: err.stack,"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "cwe": "CWE-209",
+            "owasp": "A02:2025"
+          }
+        }
+      ],
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "properties": {
+            "filesScanned": 13,
+            "linesScanned": 391,
+            "parsedPercent": 100.0
+          }
+        }
+      ]
+    }
+  ]
+}
