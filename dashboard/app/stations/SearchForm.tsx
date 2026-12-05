@@ -1,8 +1,7 @@
 "use client";
 import { useState } from "react";
 
-// Пошук станцій за назвою. Значення пошуку відображається на сторінці так,
-// як його повернув сервер у полі query.
+// Пошук станцій за назвою. Значення запиту виводиться звичайним текстом JSX (автоекранування React).
 export default function SearchForm() {
   const [q, setQ] = useState("");
   const [result, setResult] = useState<any>(null);
@@ -21,7 +20,7 @@ export default function SearchForm() {
       </div>
       {result && (
         <p style={{ marginTop: 8, color: "#5a6b63" }}>
-          Знайдено за запитом «<span dangerouslySetInnerHTML={{ __html: String(result.query?.name ?? "") }} />»:
+          Знайдено за запитом «<span>{String(result.query?.name ?? "")}</span>»:
           {" "}{result.stations?.length ?? 0}
         </p>
       )}

@@ -1,6 +1,7 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { API_BASE } from "../../lib/api";
+import { sanitizeNote } from "../../lib/sanitize";
 import StationNote from "./StationNote";
 import SearchForm from "./SearchForm";
 
@@ -45,10 +46,16 @@ export default async function StationsPage() {
 
             <div style={{ marginTop: 8 }}>
               <div style={{ fontSize: 13, color: "#5a6b63", marginBottom: 4 }}>Примітка оператора:</div>
-              <div
-                style={{ padding: "8px 10px", background: "#f2f6f4", borderRadius: 6, minHeight: 20 }}
-                dangerouslySetInnerHTML={{ __html: s.note || "<span style='color:#9aa'>немає</span>" }}
-              />
+              {s.note ? (
+                <div
+                  style={{ padding: "8px 10px", background: "#f2f6f4", borderRadius: 6, minHeight: 20 }}
+                  dangerouslySetInnerHTML={{ __html: sanitizeNote(s.note) }}
+                />
+              ) : (
+                <div style={{ padding: "8px 10px", background: "#f2f6f4", borderRadius: 6, minHeight: 20 }}>
+                  <span style={{ color: "#9aa" }}>немає</span>
+                </div>
+              )}
             </div>
 
             <StationNote stationId={s.stationId} />
