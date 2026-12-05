@@ -1,0 +1,14 @@
+PASS Заголовок X-Request-Id присутній (76d997e0-254e-4dba-b381-e1fc0a35a664)
+PASS Журнал security.jsonl: усі нові рядки валідний JSON (рядків: 11)
+PASS Журнал: усі обов'язкові поля присутні
+PASS Журнал: request_uri не містить рядка запиту (?)
+PASS Журнал: відсутність секретів і токенів (чисто)
+PASS Подія authn_login_success:operator_kyiv зафіксована
+PASS Подія authz_fail для чужої станції EW-031 зафіксована
+PASS Подія malicious_ssrf зафіксована
+PASS Подія authn_login_fail:station/EW-011 зафіксована
+PASS Захист від CWE-117: підробленого запису authn_login_success:admin немає
+PASS Алерт brute_force_user для lr4_probe_9377 (знайдено: true)
+PASS Алерт ssrf_attempt для operator_kyiv (знайдено: true)
+PASS Відсутність хибного brute_force алерту для легітимного входу
+Невідповідностей: 0
