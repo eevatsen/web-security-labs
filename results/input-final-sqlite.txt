@@ -1,0 +1,18 @@
+PASS SQL легітимний пошук без поля sql — status=200, count=2, hasSql=false
+PASS SQL параметризація (літеральна лапка) — status=200, count=0, hasSql=false
+PASS SQL відхилення масиву ?city=a&city=b — status=400, error=invalid_query
+PASS Пошук станцій легітимний рядок — status=200
+PASS Пошук станцій відхилення об'єкта-оператора — status=400, error=invalid_query
+PASS Вхід відхилення нерядкового username — status=400, error=invalid_request
+PASS Телеметрія коректні показники — status=202
+PASS Телеметрія відхилення позамежних значень — status=400, error=invalid_reading
+PASS Телеметрія відхилення зайвого поля — status=400, error=invalid_reading
+PASS Імпорт із валідацією рядків (imported/skipped) — status=200, body={"ok":true,"imported":3,"skipped":0}
+PASS CSRF відхилення PUT із cookie без X-CSRF-Token — status=403, error=csrf_rejected
+PASS CSRF відхилення Sec-Fetch-Site: same-site — status=403, error=csrf_rejected
+PASS CSRF легітимне збереження через GET /auth/csrf — get=200, put=200
+PASS Зіпсований JSON -> 400 bad_request без stack trace — status=400, body={"error":"bad_request"}
+PASS Непідтримуваний Content-Type text/plain -> 415 — status=415, error=unsupported_media_type
+PASS PUT /note без поля note -> 400 invalid_note — status=400, error=invalid_note
+PASS Невідомий маршрут -> JSON 404 not_found — status=404, body={"error":"not_found"}
+Невідповідностей: 0
